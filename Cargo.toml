@@ -18,6 +18,7 @@ members = [
     "kavach-train",
     "tools/kavach-pack",
     "tools/threat-injector",
+    "xtask",
 ]
 resolver = "3"
 

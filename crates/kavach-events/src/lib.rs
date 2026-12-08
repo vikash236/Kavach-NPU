@@ -1,13 +1,15 @@
-//! Windows Event Log intelligence and sequence correlation engine per README and ADR 003.
+//! Security event intelligence and sequence correlation engine per ADR 003 and ADR 010.
 
 pub mod events;
 
 pub use events::{
-    CorrelationPattern, CriticalEventId, EVENT_FEATURES_PER_ROW, EVENT_SEQUENCE_WINDOW_SIZE,
-    EventAnomalyAlert, EventSequenceTracker, SecurityEventRecord,
+    CorrelationPattern, CoverageDegradedEvent, CoverageDegradedReason, CriticalEventId,
+    EVENT_FEATURES_PER_ROW, EVENT_SEQUENCE_WINDOW_SIZE, EventAnomalyAlert, EventProvenance,
+    EventSequenceTracker, EventSource, LinuxSecurityEventRecord, NormalizedSecurityEvent,
+    SecurityEventKind, SecurityEventRecord,
 };
 
-/// Event subscriber orchestrating unprivileged Windows Event Log ingestion and sequence analysis.
+/// Event subscriber orchestrating cross-platform event ingestion and sequence analysis.
 #[derive(Debug, Default)]
 pub struct EventSubscriber {
     tracker: EventSequenceTracker,
@@ -21,9 +23,25 @@ impl EventSubscriber {
         }
     }
 
-    /// Ingests a captured event into the rolling sequence and checks for multi-event correlations.
+    /// Ingests a captured Windows event into the rolling sequence and checks for multi-event correlations.
     pub fn ingest_event(&mut self, record: SecurityEventRecord) -> Option<EventAnomalyAlert> {
         self.tracker.record_event(record)
+    }
+
+    /// Ingests a Linux event into the rolling sequence while preserving native kind and provenance.
+    pub fn ingest_linux_event(
+        &mut self,
+        record: LinuxSecurityEventRecord,
+    ) -> Option<EventAnomalyAlert> {
+        self.tracker.record_linux_event(record)
+    }
+
+    /// Ingests a canonical normalized event into the rolling sequence.
+    pub fn ingest_normalized_event(
+        &mut self,
+        event: NormalizedSecurityEvent,
+    ) -> Option<EventAnomalyAlert> {
+        self.tracker.record_normalized_event(event)
     }
 
     /// Extracts the rolling 16x4 feature matrix for NPU Head 3 evaluation.
@@ -31,6 +49,11 @@ impl EventSubscriber {
         &self,
     ) -> [[f32; EVENT_FEATURES_PER_ROW]; EVENT_SEQUENCE_WINDOW_SIZE] {
         self.tracker.build_tensor_matrix()
+    }
+
+    /// Returns a read-only view of the rolling normalized events.
+    pub fn recent_events(&self) -> &std::collections::VecDeque<NormalizedSecurityEvent> {
+        self.tracker.recent_events()
     }
 
     /// Returns the number of events currently held in the window.

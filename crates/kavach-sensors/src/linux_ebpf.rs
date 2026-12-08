@@ -1,0 +1,690 @@
+//! Linux CO-RE eBPF telemetry adapter using `aya` (zero `unsafe` in workspace Rust).
+//!
+//! Per ADR 011: consumes fixed 96-byte records from stable kernel tracepoints
+//! (`sched_process_exec`, `sched_process_exit`, `tcp_probe`, `inet_sock_set_state`)
+//! via `aya::maps::RingBuf`, feeding `TcnEngine` (Head 2) and `EventSubscriber` (Head 3).
+//! Privilege-isolated as `kavach-npu ebpf-collector` (`CAP_BPF` + `CAP_PERFMON` + `MEMLOCK`).
+
+use aya::Ebpf;
+use aya::maps::{Array, MapData, RingBuf};
+use aya::programs::TracePoint;
+use kavach_beacon::{BeaconDetectionResult, FlowKey, PacketDirection, PacketMeta, TcnEngine};
+use kavach_events::{
+    CoverageDegradedEvent, CoverageDegradedReason, EventAnomalyAlert, EventProvenance, EventSource,
+    EventSubscriber, LinuxSecurityEventRecord, SecurityEventKind,
+};
+use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Fixed wire size of `struct kavach_bpf_event` in `kavach-ebpf/bpf/kavach_probes.bpf.c`.
+pub const EBPF_EVENT_WIRE_SIZE: usize = 96;
+
+/// Default path to the CO-RE eBPF object compiled by `cargo xtask build-ebpf`.
+pub const DEFAULT_EBPF_OBJECT_PATH: &str = "kavach-ebpf/target/kavach_probes.bpf.o";
+
+/// Maximum serialized IPC line length (16 KiB).
+pub const MAX_EBPF_IPC_LINE_BYTES: usize = 16 * 1024;
+
+const AF_INET: u16 = 2;
+const AF_INET6: u16 = 10;
+
+/// Tracepoint event kind emitted by `kavach_probes.bpf.c`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u16)]
+pub enum EbpfEventKind {
+    ProcessExec = 1,
+    ProcessExit = 2,
+    TcpProbe = 3,
+    SockState = 4,
+}
+
+impl EbpfEventKind {
+    fn from_u16(val: u16) -> Result<Self, String> {
+        match val {
+            1 => Ok(Self::ProcessExec),
+            2 => Ok(Self::ProcessExit),
+            3 => Ok(Self::TcpProbe),
+            4 => Ok(Self::SockState),
+            other => Err(format!("unknown eBPF event kind: {other}")),
+        }
+    }
+}
+
+/// Decoded user-space representation of a 96-byte kernel eBPF ring-buffer event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EbpfTelemetryEvent {
+    pub timestamp_ns: u64,
+    pub pid: u32,
+    pub uid: u32,
+    pub kind: EbpfEventKind,
+    pub family: u16,
+    pub sport: u16,
+    pub dport: u16,
+    pub payload_bytes: u32,
+    pub protocol: u16,
+    pub is_inbound: bool,
+    pub new_state: u8,
+    pub src_ip: IpAddr,
+    pub dst_ip: IpAddr,
+    pub comm_or_path: String,
+}
+
+fn read_u16_ne(buf: &[u8], offset: usize) -> u16 {
+    u16::from_ne_bytes([buf[offset], buf[offset + 1]])
+}
+
+fn read_u32_ne(buf: &[u8], offset: usize) -> u32 {
+    u32::from_ne_bytes([
+        buf[offset],
+        buf[offset + 1],
+        buf[offset + 2],
+        buf[offset + 3],
+    ])
+}
+
+fn read_u64_ne(buf: &[u8], offset: usize) -> u64 {
+    u64::from_ne_bytes([
+        buf[offset],
+        buf[offset + 1],
+        buf[offset + 2],
+        buf[offset + 3],
+        buf[offset + 4],
+        buf[offset + 5],
+        buf[offset + 6],
+        buf[offset + 7],
+    ])
+}
+
+fn parse_ip(family: u16, raw: &[u8]) -> IpAddr {
+    if family == AF_INET6 {
+        let mut octets = [0u8; 16];
+        octets.copy_from_slice(&raw[..16]);
+        IpAddr::V6(Ipv6Addr::from(octets))
+    } else {
+        IpAddr::V4(Ipv4Addr::new(raw[0], raw[1], raw[2], raw[3]))
+    }
+}
+
+/// Decodes a fixed 96-byte ring-buffer frame using safe slice reads (zero `unsafe`).
+pub fn decode_ebpf_event(buf: &[u8]) -> Result<EbpfTelemetryEvent, String> {
+    if buf.len() != EBPF_EVENT_WIRE_SIZE {
+        return Err(format!(
+            "invalid eBPF event frame length {} (expected {EBPF_EVENT_WIRE_SIZE})",
+            buf.len()
+        ));
+    }
+
+    let timestamp_ns = read_u64_ne(buf, 0);
+    let pid = read_u32_ne(buf, 8);
+    let uid = read_u32_ne(buf, 12);
+    let kind = EbpfEventKind::from_u16(read_u16_ne(buf, 16))?;
+    let family = read_u16_ne(buf, 18);
+    let sport = read_u16_ne(buf, 20);
+    let dport = read_u16_ne(buf, 22);
+    let payload_bytes = read_u32_ne(buf, 24);
+    let protocol = read_u16_ne(buf, 28);
+    let is_inbound = buf[30] == 1;
+    let new_state = buf[31];
+    let src_ip = parse_ip(family, &buf[32..48]);
+    let dst_ip = parse_ip(family, &buf[48..64]);
+
+    let raw_comm = &buf[64..96];
+    let nul_pos = raw_comm
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(raw_comm.len());
+    let comm_or_path = String::from_utf8_lossy(&raw_comm[..nul_pos]).into_owned();
+
+    Ok(EbpfTelemetryEvent {
+        timestamp_ns,
+        pid,
+        uid,
+        kind,
+        family,
+        sport,
+        dport,
+        payload_bytes,
+        protocol,
+        is_inbound,
+        new_state,
+        src_ip,
+        dst_ip,
+        comm_or_path,
+    })
+}
+
+/// Evaluates whether an exec path matches high-risk staging directories for Head 3.
+pub fn is_suspicious_exec_path(path: &str) -> bool {
+    path.starts_with("/tmp/")
+        || path.starts_with("/var/tmp/")
+        || path.starts_with("/dev/shm/")
+        || path.contains("/.cache/")
+}
+
+/// Outcome of feeding a decoded eBPF event into Beacon & Event engines.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EbpfProcessOutcome {
+    pub flow_alert: Option<BeaconDetectionResult>,
+    pub exec_alert: Option<EventAnomalyAlert>,
+}
+
+/// Bridges decoded eBPF telemetry into `TcnEngine` (Head 2) and `EventSubscriber` (Head 3).
+pub struct EbpfTelemetryProcessor {
+    beacon: Arc<Mutex<TcnEngine>>,
+    events: Arc<Mutex<EventSubscriber>>,
+}
+
+impl EbpfTelemetryProcessor {
+    pub fn new(beacon: Arc<Mutex<TcnEngine>>, events: Arc<Mutex<EventSubscriber>>) -> Self {
+        Self { beacon, events }
+    }
+
+    pub fn beacon(&self) -> &Arc<Mutex<TcnEngine>> {
+        &self.beacon
+    }
+
+    pub fn process_event(&self, ev: &EbpfTelemetryEvent, now_unix_ms: u64) -> EbpfProcessOutcome {
+        match ev.kind {
+            EbpfEventKind::TcpProbe => {
+                if ev.family != AF_INET && ev.family != AF_INET6 {
+                    return EbpfProcessOutcome {
+                        flow_alert: None,
+                        exec_alert: None,
+                    };
+                }
+                let flow_key = FlowKey::new(
+                    ev.src_ip,
+                    ev.sport,
+                    ev.dst_ip,
+                    ev.dport,
+                    ev.protocol.min(255) as u8,
+                );
+                let meta = PacketMeta {
+                    timestamp_ns: ev.timestamp_ns,
+                    payload_bytes: ev.payload_bytes,
+                    direction: if ev.is_inbound {
+                        PacketDirection::Inbound
+                    } else {
+                        PacketDirection::Outbound
+                    },
+                };
+                let flow_alert = self
+                    .beacon
+                    .lock()
+                    .ok()
+                    .and_then(|mut b| b.ingest_packet(flow_key, meta));
+                EbpfProcessOutcome {
+                    flow_alert,
+                    exec_alert: None,
+                }
+            }
+            EbpfEventKind::ProcessExec => {
+                let exec_alert = if is_suspicious_exec_path(&ev.comm_or_path) {
+                    let record = LinuxSecurityEventRecord::new(
+                        SecurityEventKind::SuspiciousScriptOrExec,
+                        now_unix_ms,
+                        ev.pid,
+                        format!("uid:{}", ev.uid),
+                        ev.comm_or_path.clone(),
+                    )
+                    .with_provenance(EventProvenance {
+                        source: Some(EventSource::Ebpf),
+                        cursor_or_serial: Some(ev.timestamp_ns.to_string()),
+                        boot_id: None,
+                        raw_event_id: Some("sched_process_exec".to_string()),
+                    });
+                    self.events
+                        .lock()
+                        .ok()
+                        .and_then(|mut s| s.ingest_linux_event(record))
+                } else {
+                    None
+                };
+                EbpfProcessOutcome {
+                    flow_alert: None,
+                    exec_alert,
+                }
+            }
+            EbpfEventKind::ProcessExit | EbpfEventKind::SockState => EbpfProcessOutcome {
+                flow_alert: None,
+                exec_alert: None,
+            },
+        }
+    }
+}
+
+/// Errors initializing or attaching kernel eBPF probes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EbpfInitError {
+    ObjectMissing(String),
+    PermissionDenied(String),
+    AttachFailed(String),
+}
+
+impl std::fmt::Display for EbpfInitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ObjectMissing(p) => {
+                write!(
+                    f,
+                    "eBPF object missing at {p} (build with `cargo xtask build-ebpf`)"
+                )
+            }
+            Self::PermissionDenied(msg) => write!(
+                f,
+                "eBPF load/attach denied ({msg}): requires isolated loader with CAP_BPF + CAP_PERFMON"
+            ),
+            Self::AttachFailed(msg) => write!(f, "eBPF attach error: {msg}"),
+        }
+    }
+}
+
+/// Live CO-RE eBPF collector attaching tracepoints and polling `RingBuf` via `aya`.
+pub struct LiveEbpfCollector {
+    _ebpf: Ebpf,
+    ring: RingBuf<MapData>,
+    drops: Option<Array<MapData, u64>>,
+    last_drops: u64,
+}
+
+impl LiveEbpfCollector {
+    /// Loads compiled `.bpf.o` and attaches the 4 stable tracepoints.
+    pub fn load_and_attach(obj_path: &Path) -> Result<Self, EbpfInitError> {
+        if !obj_path.is_file() {
+            return Err(EbpfInitError::ObjectMissing(obj_path.display().to_string()));
+        }
+
+        let mut ebpf = Ebpf::load_file(obj_path).map_err(|err| {
+            let text = err.to_string();
+            if text.contains("Operation not permitted")
+                || text.contains("Permission denied")
+                || text.contains("EPERM")
+            {
+                EbpfInitError::PermissionDenied(text)
+            } else {
+                EbpfInitError::AttachFailed(text)
+            }
+        })?;
+
+        let probes = [
+            ("handle_sched_process_exec", "sched", "sched_process_exec"),
+            ("handle_sched_process_exit", "sched", "sched_process_exit"),
+            ("handle_tcp_probe", "tcp", "tcp_probe"),
+            ("handle_inet_sock_set_state", "sock", "inet_sock_set_state"),
+        ];
+
+        for (prog_name, category, tp_name) in probes {
+            let prog_ref = ebpf.program_mut(prog_name).ok_or_else(|| {
+                EbpfInitError::AttachFailed(format!("missing program {prog_name}"))
+            })?;
+            let tp: &mut TracePoint = prog_ref
+                .try_into()
+                .map_err(|e| EbpfInitError::AttachFailed(format!("{prog_name}: {e}")))?;
+            tp.load().map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("Operation not permitted") || msg.contains("EPERM") {
+                    EbpfInitError::PermissionDenied(msg)
+                } else {
+                    EbpfInitError::AttachFailed(format!("load {prog_name}: {msg}"))
+                }
+            })?;
+            tp.attach(category, tp_name).map_err(|e| {
+                EbpfInitError::AttachFailed(format!("attach {category}/{tp_name}: {e}"))
+            })?;
+        }
+
+        let events_map = ebpf
+            .take_map("EVENTS")
+            .ok_or_else(|| EbpfInitError::AttachFailed("missing EVENTS ringbuf map".into()))?;
+        let ring = RingBuf::try_from(events_map)
+            .map_err(|e| EbpfInitError::AttachFailed(format!("EVENTS RingBuf: {e}")))?;
+
+        let drops = ebpf
+            .take_map("DROPS")
+            .and_then(|m| Array::<MapData, u64>::try_from(m).ok());
+
+        Ok(Self {
+            _ebpf: ebpf,
+            ring,
+            drops,
+            last_drops: 0,
+        })
+    }
+
+    /// Drains up to `max_events` from the ring buffer without blocking.
+    pub fn poll_events(
+        &mut self,
+        max_events: usize,
+        now_unix_ms: u64,
+    ) -> (Vec<EbpfTelemetryEvent>, Option<CoverageDegradedEvent>) {
+        let mut out = Vec::with_capacity(max_events.min(64));
+        for _ in 0..max_events {
+            match self.ring.next() {
+                Some(item) => {
+                    if let Ok(ev) = decode_ebpf_event(&item) {
+                        out.push(ev);
+                    }
+                }
+                None => break,
+            }
+        }
+
+        let mut degraded = None;
+        if let Some(ref drops_map) = self.drops
+            && let Ok(total_drops) = drops_map.get(&0, 0)
+            && total_drops > self.last_drops
+        {
+            let delta = total_drops - self.last_drops;
+            self.last_drops = total_drops;
+            degraded = Some(CoverageDegradedEvent {
+                reason: CoverageDegradedReason::EbpfRingBufferDropped {
+                    dropped_count: delta,
+                },
+                timestamp_unix_ms: now_unix_ms,
+                detail: format!("eBPF ring buffer dropped {delta} event(s)"),
+            });
+        }
+
+        (out, degraded)
+    }
+}
+
+/// Framed message sent from isolated `ebpf-collector` to unprivileged Observer daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "msg_type", rename_all = "snake_case")]
+pub enum EbpfCollectorMessage {
+    Event(EbpfTelemetryEvent),
+    Degraded {
+        dropped_count: u64,
+        timestamp_unix_ms: u64,
+        detail: String,
+    },
+}
+
+/// Resolves the `ebpf-collector` `AF_UNIX` ingest socket path.
+pub fn default_ebpf_socket_path() -> PathBuf {
+    if let Some(override_path) = std::env::var_os("KAVACH_EBPF_SOCKET")
+        && !override_path.is_empty()
+    {
+        return PathBuf::from(override_path);
+    }
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .map(|dir| dir.join("kavach-ebpf.sock"))
+        .unwrap_or_else(|| PathBuf::from("/run/kavach/ebpf.sock"))
+}
+
+/// Non-blocking `AF_UNIX` client used by `kavach-npu ebpf-collector`.
+pub struct EbpfCollectorClient {
+    stream: UnixStream,
+}
+
+impl EbpfCollectorClient {
+    pub fn connect(path: &Path) -> std::io::Result<Self> {
+        let stream = UnixStream::connect(path)?;
+        stream.set_write_timeout(Some(Duration::from_millis(50)))?;
+        Ok(Self { stream })
+    }
+
+    pub fn send(&mut self, msg: &EbpfCollectorMessage) -> std::io::Result<()> {
+        let mut line = serde_json::to_string(msg)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        if line.len() >= MAX_EBPF_IPC_LINE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "eBPF message exceeds maximum size",
+            ));
+        }
+        line.push('\n');
+        self.stream.write_all(line.as_bytes())
+    }
+}
+
+/// Non-blocking `AF_UNIX` server receiving `EbpfCollectorMessage` lines in the Observer daemon.
+pub struct EbpfIngestServer {
+    listener: UnixListener,
+    socket_path: PathBuf,
+    clients: Vec<BufReader<UnixStream>>,
+}
+
+impl EbpfIngestServer {
+    pub fn bind(path: &Path) -> std::io::Result<Self> {
+        let _ = std::fs::remove_file(path);
+        let listener = UnixListener::bind(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o620))?;
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            listener,
+            socket_path: path.to_path_buf(),
+            clients: Vec::with_capacity(4),
+        })
+    }
+
+    pub fn accept_pending(&mut self) {
+        while self.clients.len() < 4 {
+            match self.listener.accept() {
+                Ok((stream, _)) => {
+                    if stream.set_nonblocking(true).is_ok() {
+                        self.clients.push(BufReader::new(stream));
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+    }
+
+    pub fn drain_messages(&mut self, max_messages: usize) -> Vec<EbpfCollectorMessage> {
+        self.accept_pending();
+        let mut out = Vec::new();
+        let mut keep = Vec::with_capacity(self.clients.len());
+
+        for mut reader in self.clients.drain(..) {
+            let mut alive = true;
+            while out.len() < max_messages {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        alive = false;
+                        break;
+                    }
+                    Ok(_) => {
+                        if line.len() <= MAX_EBPF_IPC_LINE_BYTES
+                            && let Ok(msg) =
+                                serde_json::from_str::<EbpfCollectorMessage>(line.trim())
+                        {
+                            out.push(msg);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        alive = false;
+                        break;
+                    }
+                }
+            }
+            if alive {
+                keep.push(reader);
+            }
+        }
+        self.clients = keep;
+        out
+    }
+}
+
+impl Drop for EbpfIngestServer {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kavach_events::CorrelationPattern;
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_raw_frame(
+        timestamp_ns: u64,
+        pid: u32,
+        uid: u32,
+        kind: u16,
+        family: u16,
+        sport: u16,
+        dport: u16,
+        payload_bytes: u32,
+        src_ip: &[u8],
+        dst_ip: &[u8],
+        comm_or_path: &str,
+    ) -> [u8; EBPF_EVENT_WIRE_SIZE] {
+        let mut buf = [0u8; EBPF_EVENT_WIRE_SIZE];
+        buf[0..8].copy_from_slice(&timestamp_ns.to_ne_bytes());
+        buf[8..12].copy_from_slice(&pid.to_ne_bytes());
+        buf[12..16].copy_from_slice(&uid.to_ne_bytes());
+        buf[16..18].copy_from_slice(&kind.to_ne_bytes());
+        buf[18..20].copy_from_slice(&family.to_ne_bytes());
+        buf[20..22].copy_from_slice(&sport.to_ne_bytes());
+        buf[22..24].copy_from_slice(&dport.to_ne_bytes());
+        buf[24..28].copy_from_slice(&payload_bytes.to_ne_bytes());
+        buf[28..30].copy_from_slice(&6u16.to_ne_bytes());
+        buf[32..32 + src_ip.len().min(16)].copy_from_slice(&src_ip[..src_ip.len().min(16)]);
+        buf[48..48 + dst_ip.len().min(16)].copy_from_slice(&dst_ip[..dst_ip.len().min(16)]);
+        let bytes = comm_or_path.as_bytes();
+        let len = bytes.len().min(32);
+        buf[64..64 + len].copy_from_slice(&bytes[..len]);
+        buf
+    }
+
+    #[test]
+    fn test_decode_ebpf_tcp_and_exec_frames_and_reject_invalid() {
+        assert!(decode_ebpf_event(&[0u8; 10]).is_err());
+
+        let bad_kind = encode_raw_frame(1, 2, 3, 99, AF_INET, 0, 0, 0, &[0; 4], &[0; 4], "");
+        assert!(decode_ebpf_event(&bad_kind).is_err());
+
+        let tcp_raw = encode_raw_frame(
+            5_000_000_000,
+            1234,
+            1000,
+            3,
+            AF_INET,
+            49152,
+            443,
+            256,
+            &[192, 168, 1, 50],
+            &[198, 51, 100, 7],
+            "curl",
+        );
+        let decoded = decode_ebpf_event(&tcp_raw).expect("decode tcp frame");
+        assert_eq!(decoded.kind, EbpfEventKind::TcpProbe);
+        assert_eq!(decoded.src_ip, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)));
+        assert_eq!(decoded.dst_ip, IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)));
+        assert_eq!(decoded.dport, 443);
+        assert_eq!(decoded.comm_or_path, "curl");
+    }
+
+    #[test]
+    fn test_ebpf_processor_detects_c2_beacon_and_tmp_exec() {
+        let beacon = Arc::new(Mutex::new(TcnEngine::new()));
+        let events = Arc::new(Mutex::new(EventSubscriber::new()));
+        let processor = EbpfTelemetryProcessor::new(beacon, events.clone());
+
+        let mut beacon_flagged = false;
+        for i in 0..32u64 {
+            let frame = encode_raw_frame(
+                (i + 1) * 1_000_000_000,
+                2222,
+                1000,
+                3,
+                AF_INET,
+                50000,
+                8443,
+                128,
+                &[10, 0, 0, 2],
+                &[203, 0, 113, 42],
+                "implant",
+            );
+            let ev = decode_ebpf_event(&frame).expect("decode");
+            let out = processor.process_event(&ev, 1000 + i * 1000);
+            if let Some(res) = out.flow_alert
+                && res.is_c2_beacon
+            {
+                beacon_flagged = true;
+            }
+        }
+        assert!(
+            beacon_flagged,
+            "32 periodic eBPF TcpProbe events must trigger C2 beacon"
+        );
+
+        let exec_frame = encode_raw_frame(
+            99_000_000_000,
+            3333,
+            1000,
+            1,
+            0,
+            0,
+            0,
+            0,
+            &[0; 4],
+            &[0; 4],
+            "/tmp/payload.bin",
+        );
+        let exec_ev = decode_ebpf_event(&exec_frame).expect("decode exec");
+        let exec_out = processor.process_event(&exec_ev, 50_000);
+        let alert = exec_out
+            .exec_alert
+            .expect("suspicious /tmp exec must alert");
+        assert!(matches!(
+            alert.pattern,
+            CorrelationPattern::SuspiciousScriptExecution { process_id: 3333 }
+        ));
+        assert_eq!(alert.provenance.source, Some(EventSource::Ebpf));
+        assert_eq!(
+            alert.provenance.raw_event_id.as_deref(),
+            Some("sched_process_exec")
+        );
+    }
+
+    #[test]
+    fn test_ebpf_missing_object_reports_clean_error() {
+        let err = LiveEbpfCollector::load_and_attach(Path::new("/nonexistent/missing.bpf.o"))
+            .err()
+            .expect("must fail when object missing");
+        assert!(matches!(err, EbpfInitError::ObjectMissing(_)));
+    }
+
+    #[test]
+    fn test_ebpf_ipc_roundtrip() {
+        let sock =
+            std::env::temp_dir().join(format!("kavach-ebpf-ipc-{}.sock", std::process::id()));
+        let mut server = EbpfIngestServer::bind(&sock).expect("bind ebpf ingest");
+        let mut client = EbpfCollectorClient::connect(&sock).expect("connect ebpf client");
+
+        let frame = encode_raw_frame(
+            12345,
+            100,
+            1000,
+            1,
+            0,
+            0,
+            0,
+            0,
+            &[0; 4],
+            &[0; 4],
+            "/usr/bin/ls",
+        );
+        let msg = EbpfCollectorMessage::Event(decode_ebpf_event(&frame).expect("decode"));
+        client.send(&msg).expect("send");
+        drop(client);
+
+        let msgs = server.drain_messages(10);
+        assert_eq!(msgs, vec![msg]);
+    }
+}

@@ -7,7 +7,17 @@ pub mod etw_kernel_file;
 #[cfg(windows)]
 pub mod etw_tcpip;
 #[cfg(target_os = "linux")]
+pub mod linux_alerts;
+#[cfg(target_os = "linux")]
+pub mod linux_ebpf;
+#[cfg(target_os = "linux")]
+pub mod linux_fanotify;
+#[cfg(target_os = "linux")]
+pub mod linux_journal;
+#[cfg(target_os = "linux")]
 pub mod linux_observer;
+#[cfg(target_os = "linux")]
+pub mod linux_preflight;
 #[cfg(windows)]
 pub mod pipe_broker;
 #[cfg(windows)]
@@ -20,7 +30,34 @@ pub use etw_kernel_file::{KernelFileConsumer, KernelFileEvent};
 #[cfg(windows)]
 pub use etw_tcpip::{TcpipConsumer, TcpipPacketEvent};
 #[cfg(target_os = "linux")]
+pub use linux_alerts::{
+    AlertBroadcaster, AlertSeverity, AlertStreamClient, DEFAULT_ALERT_RATE_LIMIT_MS,
+    ObserverAlertRecord, default_alert_socket_path, dispatch_desktop_notification,
+};
+#[cfg(target_os = "linux")]
+pub use linux_ebpf::{
+    DEFAULT_EBPF_OBJECT_PATH, EBPF_EVENT_WIRE_SIZE, EbpfCollectorClient, EbpfCollectorMessage,
+    EbpfEventKind, EbpfIngestServer, EbpfInitError, EbpfProcessOutcome, EbpfTelemetryEvent,
+    EbpfTelemetryProcessor, LiveEbpfCollector, decode_ebpf_event, default_ebpf_socket_path,
+    is_suspicious_exec_path,
+};
+#[cfg(target_os = "linux")]
+pub use linux_fanotify::{
+    CollectorClient, CollectorIngestServer, CollectorMessage, FanotifyInitError, FanotifySampleJob,
+    FanotifyTripwireEvaluator, FileDedupeCache, FileIdentityKey, LiveFanotifyCollector,
+    ProcessIdentityCache, TripwireSampleOutcome, TripwireWorkerPool, WorkloadSuppressionPolicy,
+    WorkloadSuppressionRule, default_collector_socket_path, parse_proc_cgroup,
+    parse_proc_stat_starttime,
+};
+#[cfg(target_os = "linux")]
+pub use linux_journal::{
+    JournalConsumer, JournalCursorState, JournalEntry, JournalIngestOutcome, JournalctlStream,
+    classify_journal_entry, parse_journal_json_line,
+};
+#[cfg(target_os = "linux")]
 pub use linux_observer::{UnixVerdictServer, default_socket_path};
+#[cfg(target_os = "linux")]
+pub use linux_preflight::{LinuxPreflightReport, LockdownMode, WatchMountInfo};
 #[cfg(windows)]
 pub use pipe_broker::{KAVACH_BROKER_PIPE_NAME, PipeBrokerServer, PipeVerdictDispatcher};
 #[cfg(windows)]

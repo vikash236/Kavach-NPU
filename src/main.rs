@@ -609,10 +609,255 @@ pub fn run_live_sentinel_daemon(config: &KavachConfig) {
 }
 
 #[cfg(target_os = "linux")]
-pub fn run_live_sentinel_daemon_ext(_config: &KavachConfig, continuous: bool, max_ticks: usize) {
-    use kavach_sensors::{UnixVerdictServer, default_socket_path};
+fn default_journal_cursor_path() -> std::path::PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .map(|dir| dir.join("kavach-journal-cursor.json"))
+        .unwrap_or_else(|| std::path::PathBuf::from("/var/lib/kavach/journal-cursor.json"))
+}
+
+#[cfg(target_os = "linux")]
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[cfg(target_os = "linux")]
+fn run_notify_agent(socket_override: Option<&str>, once: bool) {
+    use kavach_sensors::{
+        AlertStreamClient, default_alert_socket_path, dispatch_desktop_notification,
+    };
     use std::sync::{
         Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, stop.clone());
+    let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, stop.clone());
+
+    let sock = socket_override
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(default_alert_socket_path);
+
+    while !stop.load(Ordering::Relaxed) {
+        match AlertStreamClient::connect(&sock) {
+            Ok(mut client) => {
+                while !stop.load(Ordering::Relaxed) {
+                    match client.read_next() {
+                        Ok(Some(alert)) => {
+                            if let Err(err) = dispatch_desktop_notification(&alert) {
+                                eprintln!("notify-agent warn: {err}");
+                            }
+                            if once {
+                                return;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            eprintln!("notify-agent stream error: {err}");
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(_) if once => {
+                eprintln!(
+                    "notify-agent: alert socket unavailable at {}",
+                    sock.display()
+                );
+                std::process::exit(1);
+            }
+            Err(_) => {}
+        }
+        if once {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn publish_observer_alert(
+    broadcaster: &mut Option<kavach_sensors::AlertBroadcaster>,
+    severity: kavach_sensors::AlertSeverity,
+    subsystem: &str,
+    title: &str,
+    summary: String,
+    source: Option<String>,
+    cursor_or_serial: Option<String>,
+) {
+    if let Some(b) = broadcaster.as_mut() {
+        let _ = b.publish(&kavach_sensors::ObserverAlertRecord {
+            timestamp_unix_ms: now_unix_ms(),
+            severity,
+            subsystem: subsystem.to_string(),
+            title: title.to_string(),
+            summary,
+            source,
+            cursor_or_serial,
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_fanotify_collector(socket_override: Option<&str>, continuous: bool) {
+    use kavach_core::LINUX_WATCH_ROOTS;
+    use kavach_sensors::{
+        CollectorClient, CollectorMessage, LiveFanotifyCollector, default_collector_socket_path,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, stop.clone());
+    let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, stop.clone());
+
+    let mut collector = match LiveFanotifyCollector::init(&LINUX_WATCH_ROOTS) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!(
+                "{{\"level\":\"error\",\"event\":\"fanotify_init_failed\",\"error\":\"{}\"}}",
+                err
+            );
+            std::process::exit(1);
+        }
+    };
+
+    let sock = socket_override
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(default_collector_socket_path);
+    let mut client: Option<CollectorClient> = None;
+    let mut ticks = 0usize;
+
+    println!(
+        "{{\"level\":\"info\",\"event\":\"fanotify_collector_started\",\"socket\":\"{}\"}}",
+        sock.display()
+    );
+    while !stop.load(Ordering::Relaxed) && (continuous || ticks < 10) {
+        ticks += 1;
+        if client.is_none() {
+            client = CollectorClient::connect(&sock).ok();
+        }
+        let (jobs, degraded) = collector.poll_events(now_unix_ms());
+        if let Some(ref mut c) = client {
+            for deg in degraded {
+                if c.send(&CollectorMessage::Degraded {
+                    reason: format!("{:?}", deg.reason),
+                    timestamp_unix_ms: deg.timestamp_unix_ms,
+                    detail: deg.detail,
+                })
+                .is_err()
+                {
+                    client = None;
+                    break;
+                }
+            }
+        }
+        if let Some(ref mut c) = client {
+            for job in jobs {
+                if c.send(&CollectorMessage::Sample(job)).is_err() {
+                    client = None;
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    println!(
+        "{{\"level\":\"info\",\"event\":\"fanotify_collector_stopped\",\"ticks\":{}}}",
+        ticks
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn run_ebpf_collector(obj_override: Option<&str>, socket_override: Option<&str>, continuous: bool) {
+    use kavach_sensors::{
+        DEFAULT_EBPF_OBJECT_PATH, EbpfCollectorClient, EbpfCollectorMessage, LiveEbpfCollector,
+        default_ebpf_socket_path,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, stop.clone());
+    let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, stop.clone());
+
+    let obj_path = std::path::PathBuf::from(obj_override.unwrap_or(DEFAULT_EBPF_OBJECT_PATH));
+    let mut collector = match LiveEbpfCollector::load_and_attach(&obj_path) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!(
+                "{{\"level\":\"error\",\"event\":\"ebpf_init_failed\",\"error\":\"{}\"}}",
+                err.to_string().replace('"', "'")
+            );
+            std::process::exit(1);
+        }
+    };
+
+    let sock = socket_override
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(default_ebpf_socket_path);
+    let mut client: Option<EbpfCollectorClient> = None;
+    let mut ticks = 0usize;
+
+    println!(
+        "{{\"level\":\"info\",\"event\":\"ebpf_collector_started\",\"socket\":\"{}\"}}",
+        sock.display()
+    );
+    while !stop.load(Ordering::Relaxed) && (continuous || ticks < 10) {
+        ticks += 1;
+        if client.is_none() {
+            client = EbpfCollectorClient::connect(&sock).ok();
+        }
+        let (events, degraded) = collector.poll_events(128, now_unix_ms());
+        if let Some(ref mut c) = client
+            && let Some(deg) = degraded
+            && c.send(&EbpfCollectorMessage::Degraded {
+                dropped_count: match deg.reason {
+                    kavach_events::CoverageDegradedReason::EbpfRingBufferDropped {
+                        dropped_count,
+                    } => dropped_count,
+                    _ => 0,
+                },
+                timestamp_unix_ms: deg.timestamp_unix_ms,
+                detail: deg.detail,
+            })
+            .is_err()
+        {
+            client = None;
+        }
+        if let Some(ref mut c) = client {
+            for ev in events {
+                if c.send(&EbpfCollectorMessage::Event(ev)).is_err() {
+                    client = None;
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    println!(
+        "{{\"level\":\"info\",\"event\":\"ebpf_collector_stopped\",\"ticks\":{}}}",
+        ticks
+    );
+}
+
+#[cfg(target_os = "linux")]
+pub fn run_live_sentinel_daemon_ext(config: &KavachConfig, continuous: bool, max_ticks: usize) {
+    use kavach_sensors::{
+        AlertBroadcaster, AlertSeverity, CollectorIngestServer, CollectorMessage,
+        DEFAULT_ALERT_RATE_LIMIT_MS, EbpfCollectorMessage, EbpfIngestServer,
+        EbpfTelemetryProcessor, JournalConsumer, JournalCursorState, JournalctlStream,
+        TripwireWorkerPool, UnixVerdictServer, WorkloadSuppressionPolicy,
+        default_alert_socket_path, default_collector_socket_path, default_ebpf_socket_path,
+        default_socket_path,
+    };
+    use std::sync::{
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     };
     let stop = Arc::new(AtomicBool::new(false));
@@ -633,12 +878,87 @@ pub fn run_live_sentinel_daemon_ext(_config: &KavachConfig, continuous: bool, ma
         eprintln!("{{\"level\":\"error\",\"event\":\"observer_socket_nonblocking\"}}");
         return;
     }
+
+    let alert_sock_path = default_alert_socket_path();
+    let mut alert_broadcaster = match AlertBroadcaster::bind(
+        &alert_sock_path,
+        DEFAULT_ALERT_RATE_LIMIT_MS,
+    ) {
+        Ok(b) => Some(b),
+        Err(error) => {
+            eprintln!(
+                "{{\"level\":\"warn\",\"event\":\"alert_socket_unavailable\",\"path\":\"{}\",\"error\":\"{}\"}}",
+                alert_sock_path.display(),
+                error
+            );
+            None
+        }
+    };
+
+    let collector_sock_path = default_collector_socket_path();
+    let mut collector_server = match CollectorIngestServer::bind(&collector_sock_path) {
+        Ok(s) => Some(s),
+        Err(error) => {
+            eprintln!(
+                "{{\"level\":\"warn\",\"event\":\"fanotify_ingest_unavailable\",\"path\":\"{}\",\"error\":\"{}\"}}",
+                collector_sock_path.display(),
+                error
+            );
+            None
+        }
+    };
+    let ebpf_sock_path = default_ebpf_socket_path();
+    let mut ebpf_server = match EbpfIngestServer::bind(&ebpf_sock_path) {
+        Ok(s) => Some(s),
+        Err(error) => {
+            eprintln!(
+                "{{\"level\":\"warn\",\"event\":\"ebpf_ingest_unavailable\",\"path\":\"{}\",\"error\":\"{}\"}}",
+                ebpf_sock_path.display(),
+                error
+            );
+            None
+        }
+    };
+    let tripwire_pool = TripwireWorkerPool::spawn(WorkloadSuppressionPolicy::default());
+
+    let npu_session = NpuSession::from_config(config, &kavach_core::PINNED_REFERENCE_PUBLIC_KEY);
+    let beacon_engine = Arc::new(Mutex::new(TcnEngine::new()));
+    let event_subscriber = Arc::new(Mutex::new(EventSubscriber::new()));
+    let ebpf_processor =
+        EbpfTelemetryProcessor::new(beacon_engine.clone(), event_subscriber.clone());
+    let cursor_path = default_journal_cursor_path();
+    let initial_cursor = if continuous {
+        JournalCursorState::load_from_file(&cursor_path)
+    } else {
+        JournalCursorState::default()
+    };
+    let mut journal_consumer = JournalConsumer::new(event_subscriber.clone(), initial_cursor);
+    let journal_stream = match JournalctlStream::spawn(
+        journal_consumer.cursor_state().cursor.as_deref(),
+    ) {
+        Ok(stream) => Some(stream),
+        Err(error) => {
+            eprintln!(
+                "{{\"level\":\"warn\",\"event\":\"coverage_degraded\",\"reason\":\"journal_stream_unavailable\",\"detail\":\"{}\"}}",
+                error
+            );
+            None
+        }
+    };
+
     println!(
-        "{{\"level\":\"info\",\"event\":\"observer_started\",\"mode\":\"observer_only\",\"inference\":\"CPU_BASELINE\"}}"
+        "{{\"level\":\"info\",\"event\":\"observer_started\",\"mode\":\"observer_only\",\"inference\":\"CPU_BASELINE\",\"journal_active\":{},\"alert_socket_active\":{},\"fanotify_ingest_active\":{},\"ebpf_ingest_active\":{}}}",
+        journal_stream.is_some(),
+        alert_broadcaster.is_some(),
+        collector_server.is_some(),
+        ebpf_server.is_some()
     );
     let mut ticks = 0usize;
     while !stop.load(Ordering::Relaxed) && (continuous || ticks < max_ticks) {
         ticks += 1;
+        if let Some(ref mut broadcaster) = alert_broadcaster {
+            broadcaster.accept_pending();
+        }
         match server.accept_once() {
             Ok(peer) => println!(
                 "{{\"level\":\"info\",\"event\":\"verdict_observed\",\"pid\":{},\"uid\":{},\"action\":\"denied_observer_mode\"}}",
@@ -650,8 +970,269 @@ pub fn run_live_sentinel_daemon_ext(_config: &KavachConfig, continuous: bool, ma
                 error
             ),
         }
+
+        if let Some(ref mut ingest) = collector_server {
+            for msg in ingest.drain_messages(64) {
+                match msg {
+                    CollectorMessage::Sample(job) => {
+                        if let Err(deg) = tripwire_pool.try_submit(job) {
+                            eprintln!(
+                                "{{\"level\":\"warn\",\"event\":\"coverage_degraded\",\"detail\":\"{}\"}}",
+                                deg.detail.replace('"', "'")
+                            );
+                        }
+                    }
+                    CollectorMessage::Degraded { reason, detail, .. } => {
+                        eprintln!(
+                            "{{\"level\":\"warn\",\"event\":\"coverage_degraded\",\"reason\":\"{}\",\"detail\":\"{}\"}}",
+                            reason.replace('"', "'"),
+                            detail.replace('"', "'")
+                        );
+                        publish_observer_alert(
+                            &mut alert_broadcaster,
+                            AlertSeverity::Warn,
+                            "tripwire",
+                            "CoverageDegraded",
+                            detail,
+                            Some("Fanotify".into()),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+
+        let dropped_tw = tripwire_pool.take_dropped_count();
+        if dropped_tw > 0 {
+            eprintln!(
+                "{{\"level\":\"warn\",\"event\":\"coverage_degraded\",\"reason\":\"tripwire_queue_overflow\",\"dropped_jobs\":{}}}",
+                dropped_tw
+            );
+        }
+        let mut tripwire_sampled = false;
+        for outcome in tripwire_pool.drain_outcomes(64) {
+            tripwire_sampled = true;
+            if let Some(burst) = outcome.burst {
+                println!(
+                    "{{\"level\":\"alert\",\"event\":\"tripwire_burst\",\"pid\":{},\"distinct_files\":{},\"max_entropy\":{:.4},\"mode\":\"observer_only\"}}",
+                    burst.pid,
+                    burst.distinct_files.len(),
+                    burst.entropy_summary.max_entropy
+                );
+                publish_observer_alert(
+                    &mut alert_broadcaster,
+                    AlertSeverity::Alert,
+                    "tripwire",
+                    "HighEntropyWriteBurst",
+                    format!(
+                        "PID {} wrote {} files (max H={:.2})",
+                        burst.pid,
+                        burst.distinct_files.len(),
+                        burst.entropy_summary.max_entropy
+                    ),
+                    Some("Fanotify".into()),
+                    None,
+                );
+            }
+        }
+        if tripwire_sampled && let Ok(guard) = tripwire_pool.evaluator().lock() {
+            let io_matrix = guard.engine().tracker().build_tensor_matrix();
+            let io_tensor = kavach_core::IoInputTensor::from_f32_matrix(
+                &io_matrix,
+                kavach_core::QuantizationParams::default(),
+            );
+            if let Ok(score) = npu_session.evaluate_io_head(&io_tensor)
+                && score >= 0.85
+            {
+                println!(
+                    "{{\"level\":\"alert\",\"event\":\"head1_io_anomaly\",\"score\":{:.4},\"mode\":\"observer_only\"}}",
+                    score
+                );
+            }
+        }
+
+        if let Some(ref stream) = journal_stream {
+            let dropped = stream.take_dropped_count();
+            if dropped > 0 {
+                eprintln!(
+                    "{{\"level\":\"warn\",\"event\":\"coverage_degraded\",\"reason\":\"journal_queue_overflow\",\"dropped_lines\":{}}}",
+                    dropped
+                );
+                publish_observer_alert(
+                    &mut alert_broadcaster,
+                    AlertSeverity::Warn,
+                    "health",
+                    "JournalQueueOverflow",
+                    format!("Dropped {dropped} journal records under load"),
+                    Some("Journal".into()),
+                    None,
+                );
+            }
+            let mut classified_any = false;
+            for line in stream.drain_lines(64) {
+                match journal_consumer.process_json_line(&line) {
+                    Ok(outcome) => {
+                        if let Some(degraded) = outcome.degraded {
+                            eprintln!(
+                                "{{\"level\":\"warn\",\"event\":\"coverage_degraded\",\"detail\":\"{}\"}}",
+                                degraded.detail.replace('"', "'")
+                            );
+                            publish_observer_alert(
+                                &mut alert_broadcaster,
+                                AlertSeverity::Warn,
+                                "health",
+                                "CoverageDegraded",
+                                degraded.detail,
+                                Some("Journal".into()),
+                                None,
+                            );
+                        }
+                        if let Some(alert) = outcome.alert {
+                            println!(
+                                "{{\"level\":\"alert\",\"event\":\"journal_correlation\",\"pattern\":\"{:?}\",\"source\":\"{:?}\",\"cursor\":\"{}\"}}",
+                                alert.pattern,
+                                alert.provenance.source,
+                                alert.provenance.cursor_or_serial.as_deref().unwrap_or("")
+                            );
+                            publish_observer_alert(
+                                &mut alert_broadcaster,
+                                AlertSeverity::Alert,
+                                "events",
+                                "SecurityEventCorrelation",
+                                format!("{:?}", alert.pattern),
+                                alert.provenance.source.map(|s| format!("{s:?}")),
+                                alert.provenance.cursor_or_serial,
+                            );
+                        }
+                        if outcome.classified {
+                            classified_any = true;
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "{{\"level\":\"warn\",\"event\":\"journal_parse_error\",\"error\":\"{}\"}}",
+                            error.replace('"', "'")
+                        );
+                    }
+                }
+            }
+            if classified_any && let Ok(sub) = event_subscriber.lock() {
+                let audit_matrix = sub.build_tensor_matrix();
+                let audit_tensor = kavach_core::AuditInputTensor::from_f32_matrix(
+                    &audit_matrix,
+                    kavach_core::QuantizationParams::default(),
+                );
+                if let Ok(score) = npu_session.evaluate_audit_head(&audit_tensor)
+                    && score >= 0.85
+                {
+                    println!(
+                        "{{\"level\":\"alert\",\"event\":\"head3_audit_anomaly\",\"score\":{:.4},\"mode\":\"observer_only\"}}",
+                        score
+                    );
+                    publish_observer_alert(
+                        &mut alert_broadcaster,
+                        AlertSeverity::Alert,
+                        "events",
+                        "AuditSequenceAnomaly",
+                        format!("Head 3 score={score:.4} (observer_only)"),
+                        Some("Journal".into()),
+                        None,
+                    );
+                }
+            }
+        }
+
+        if let Some(ref mut ingest) = ebpf_server {
+            let mut net_sampled = false;
+            for msg in ingest.drain_messages(128) {
+                match msg {
+                    EbpfCollectorMessage::Event(ev) => {
+                        net_sampled = true;
+                        let out = ebpf_processor.process_event(&ev, now_unix_ms());
+                        if let Some(flow) = out.flow_alert
+                            && flow.is_c2_beacon
+                        {
+                            println!(
+                                "{{\"level\":\"alert\",\"event\":\"ebpf_c2_beacon\",\"cv\":{:.4},\"mean_ms\":{:.2},\"mode\":\"observer_only\"}}",
+                                flow.coefficient_of_variation, flow.mean_delta_ms
+                            );
+                            publish_observer_alert(
+                                &mut alert_broadcaster,
+                                AlertSeverity::Alert,
+                                "beacon",
+                                "C2BeaconingDetected",
+                                format!(
+                                    "Periodic flow CV={:.3}, interval={:.1}ms",
+                                    flow.coefficient_of_variation, flow.mean_delta_ms
+                                ),
+                                Some("Ebpf".into()),
+                                None,
+                            );
+                        }
+                        if let Some(alert) = out.exec_alert {
+                            println!(
+                                "{{\"level\":\"alert\",\"event\":\"ebpf_suspicious_exec\",\"pattern\":\"{:?}\",\"mode\":\"observer_only\"}}",
+                                alert.pattern
+                            );
+                            publish_observer_alert(
+                                &mut alert_broadcaster,
+                                AlertSeverity::Alert,
+                                "events",
+                                "SuspiciousExecPath",
+                                format!("{:?}", alert.pattern),
+                                Some("Ebpf".into()),
+                                alert.provenance.cursor_or_serial,
+                            );
+                        }
+                    }
+                    EbpfCollectorMessage::Degraded {
+                        dropped_count,
+                        detail,
+                        ..
+                    } => {
+                        eprintln!(
+                            "{{\"level\":\"warn\",\"event\":\"coverage_degraded\",\"reason\":\"ebpf_ring_dropped\",\"dropped\":{},\"detail\":\"{}\"}}",
+                            dropped_count,
+                            detail.replace('"', "'")
+                        );
+                        publish_observer_alert(
+                            &mut alert_broadcaster,
+                            AlertSeverity::Warn,
+                            "beacon",
+                            "EbpfCoverageDegraded",
+                            detail,
+                            Some("Ebpf".into()),
+                            None,
+                        );
+                    }
+                }
+            }
+            if net_sampled && let Ok(beacon) = beacon_engine.lock() {
+                let net_matrix = beacon.build_tensor_matrix();
+                let net_tensor = kavach_core::NetInputTensor::from_f32_matrix(
+                    &net_matrix,
+                    kavach_core::QuantizationParams::default(),
+                );
+                if let Ok(score) = npu_session.evaluate_net_head(&net_tensor)
+                    && score >= 0.85
+                {
+                    println!(
+                        "{{\"level\":\"alert\",\"event\":\"head2_net_anomaly\",\"score\":{:.4},\"mode\":\"observer_only\"}}",
+                        score
+                    );
+                }
+            }
+        }
+
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+    if continuous {
+        let _ = journal_consumer.cursor_state().save_atomic(&cursor_path);
+    }
+    drop(journal_stream);
+    drop(ebpf_server);
+    drop(collector_server);
+    drop(alert_broadcaster);
     println!(
         "{{\"level\":\"info\",\"event\":\"observer_stopped\",\"ticks\":{}}}",
         ticks
@@ -674,9 +1255,13 @@ USAGE:
 SUBCOMMANDS:
     status                  Display operational status and model integrity contract
     npu-check               Probe AMD NPU hardware device, driver version, and runtime bitstreams
+    preflight [--json]      Probe Linux kernel/BTF/lockdown/cgroup/mount compatibility for telemetry
     tripwire --test [PATH]  Run Shannon block entropy and sliding-window burst test
     wsl --lab-mode          Run WSL2 AF_VSOCK correlation challenge-response simulation
     daemon [--live] [--continuous]  Start the sentinel runtime daemon (--live for real ETW/WFP, -c for continuous)
+    ebpf-collector [--obj PATH] [--socket PATH] [--continuous]  Run isolated CAP_BPF/CAP_PERFMON eBPF collector
+    fanotify-collector [--socket PATH] [--continuous]  Run isolated CAP_SYS_ADMIN fanotify mount collector
+    notify-agent [--socket PATH] [--once]  Subscribe to Linux observer AF_UNIX alerts in user session
     service <ACTION>                Manage Windows Service (install, uninstall, start, stop, status, run)
     --help, -h                      Print this help information
 "#
@@ -699,6 +1284,29 @@ fn main() {
         }
         "npu-check" => {
             run_npu_check();
+        }
+        "preflight" => {
+            let as_json = args.iter().any(|a| a == "--json");
+            #[cfg(target_os = "linux")]
+            {
+                let report = kavach_sensors::LinuxPreflightReport::collect();
+                if as_json {
+                    match report.to_json_pretty() {
+                        Ok(json) => println!("{json}"),
+                        Err(e) => {
+                            eprintln!("Error: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                } else {
+                    print!("{report}");
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = as_json;
+                println!("Linux deployment preflight is only applicable on Linux hosts.");
+            }
         }
         "tripwire" => {
             let path_arg = if args.len() > 3 && args[2] == "--test" {
@@ -737,6 +1345,55 @@ fn main() {
                 run_live_sentinel_daemon(&config);
             } else {
                 run_sentinel_daemon(&config);
+            }
+        }
+        "notify-agent" => {
+            #[cfg(target_os = "linux")]
+            {
+                let once = args.iter().any(|a| a == "--once");
+                let socket_override = args
+                    .windows(2)
+                    .find(|w| w[0] == "--socket")
+                    .map(|w| w[1].as_str());
+                run_notify_agent(socket_override, once);
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                println!("User-session notify-agent is only applicable on Linux hosts.");
+            }
+        }
+        "fanotify-collector" => {
+            #[cfg(target_os = "linux")]
+            {
+                let continuous = args.iter().any(|a| a == "--continuous" || a == "-c");
+                let socket_override = args
+                    .windows(2)
+                    .find(|w| w[0] == "--socket")
+                    .map(|w| w[1].as_str());
+                run_fanotify_collector(socket_override, continuous);
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                println!("Linux fanotify-collector is only applicable on Linux hosts.");
+            }
+        }
+        "ebpf-collector" => {
+            #[cfg(target_os = "linux")]
+            {
+                let continuous = args.iter().any(|a| a == "--continuous" || a == "-c");
+                let obj_override = args
+                    .windows(2)
+                    .find(|w| w[0] == "--obj")
+                    .map(|w| w[1].as_str());
+                let socket_override = args
+                    .windows(2)
+                    .find(|w| w[0] == "--socket")
+                    .map(|w| w[1].as_str());
+                run_ebpf_collector(obj_override, socket_override, continuous);
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                println!("Linux ebpf-collector is only applicable on Linux hosts.");
             }
         }
         "service" => {
