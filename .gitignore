@@ -8,3 +8,4 @@ keys/*.key
 keys/*.key.hex
 keys/*.pub
 keys/*.pub.hex
+tools/npu-xrt-smoke/build/

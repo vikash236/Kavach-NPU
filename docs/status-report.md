@@ -1,10 +1,10 @@
 # Kavach-NPU: Honest Architecture & Implementation Status Report
 
-**Document Version:** 1.0.0  
+**Document Version:** 1.1.0  
 **Project Version:** `v0.3.0-alpha`  
-**Date:** September 2026  
+**Date:** December 2026  
 **Repository:** [https://github.com/vikash236/Kavach-NPU](https://github.com/vikash236/Kavach-NPU)  
-**Audit Context:** Technical audit remediation addressing key rotation, testability, versioning, and hardware execution claims.
+**Audit Context:** Technical audit remediation + Linux Tier-1 port Phases 1–5 (XDNA 1 `amdxdna`, native sensors, least-privilege broker, and hardware crossover evaluation).
 
 ---
 
@@ -25,17 +25,15 @@ This document provides a strictly verifiable, technical account of the current i
 | Component | Status | Implementation File | Verification Test Suite |
 | :--- | :--- | :--- | :--- |
 | **Model Verification** | ✅ **Implemented & Verified** | `crates/kavach-core/src/manifest.rs`<br>`crates/kavach-core/src/keys.rs` | `tests/bundle_verification.rs`<br>`manifest::tests::*` (Ed25519, SHA-256, rollback rejection) |
-| **NPU Hardware Probe** | ✅ **Implemented** | `crates/kavach-core/src/npu_backend.rs` | `NpuHardwareInfo::probe()` (PnP device query, driver version, path discovery) |
-| **Multi-Head Threat Scorer** | ✅ **CPU Baseline Implemented** | `crates/kavach-core/src/npu_backend.rs`<br>`crates/kavach-core/src/npu.rs` | `npu_backend::tests::*`<br>`npu::tests::*` (deterministic INT8 tensor evaluation) |
-| **Direct Hardware NPU / GPU Dispatch** | ✅ **Implemented & Verified (Phase 3)** | `crates/kavach-core/src/npu_backend.rs` | `tests/npu_parity.rs`, `benches/*` (DirectML GPU on AMD Radeon 780M / Vitis AI cascade, real hardware dispatch measured at ~450 µs) |
+| **NPU Hardware Probe** | ✅ **Implemented (Linux & Windows)** | `crates/kavach-core/src/npu_backend.rs` | `NpuHardwareInfo::probe()` (`amdxdna` `/dev/accel/accel*` + `/opt/xilinx/xrt/version.json` on Linux; PnP/WMI on Windows) |
+| **Multi-Head Threat Scorer** | ✅ **CPU Baseline Active** | `crates/kavach-core/src/npu_backend.rs`<br>`crates/kavach-core/src/npu.rs` | `npu_backend::tests::*`, `benches/npu_baseline.rs` (18.6–33.2 ns/head, ~80.2 ns/tick on Ryzen 7 7840HS) |
+| **Physical XDNA 1 XRT Smoke & Crossover** | ✅ **Verified (`[0000:06:00.1]`)** | `tools/npu-xrt-smoke/xrt_smoke.cpp`<br>`docs/benchmarks/linux-xdna1-crossover.md` | `make -C tools/npu-xrt-smoke run`, `xrt-smi validate` (`121–124 µs` XRT sync floor vs. `80.2 ns` CPU — retains CPU baseline) |
 | **Anti-Ransomware Tripwire** | ✅ **Implemented & Verified** | `crates/kavach-tripwire/src/entropy.rs`<br>`crates/kavach-tripwire/src/sliding_window.rs` | `entropy::tests::*`<br>`sliding_window::tests::*` (Shannon block entropy, burst tracker) |
 | **C2 Beacon Detector** | ✅ **Implemented & Verified** | `crates/kavach-beacon/src/lib.rs` | `benches/beacon.rs`<br>32-packet delta and jitter variance feature extraction |
-| **Autonomous WFP Firewall** | ✅ **Implemented & Verified** | `crates/kavach-firewall/src/broker.rs`<br>`crates/kavach-firewall/src/rule.rs` | `broker::tests::*`<br>`rule::tests::*` (quarantine rules, auto-cleanup on shutdown, replay defense) |
-| **Windows Event Subscriber** | ✅ **Implemented & Verified** | `crates/kavach-events/src/events.rs` | `events::tests::*` (4625 brute force, 1102 log cleared, 16-event sequence matrix) |
-| **Sensor Pipelines & ETW** | ✅ **Implemented & Verified** | `crates/kavach-sensors/src/lib.rs` | `kavach_sensors::tests::*` (Kernel-File, TCPIP, EventLog, Named Pipe broker dispatch) |
-| **WSL2 Host Boundary Sentry** | ✅ **Implemented & Verified** | `crates/kavach-wsl/src/correlator.rs`<br>`crates/kavach-wsl/src/wire.rs`<br>`crates/kavach-wsl/src/clock_sync.rs` | `correlator::tests::*`<br>`wire::tests::*`<br>`clock_sync::tests::*` (AF_VSOCK protocol, path translation, RTT bounds) |
-| **WSL2 Linux Guest Agent** | ✅ **Implemented & Verified** | `crates/kavach-wsl-guest/src/main.rs` | `kavach_wsl_guest::tests::*` (guest clock sync, audit record creation, backoff loop) |
-| **Windows SCM Service Daemon** | ✅ **Implemented & Verified** | `src/service.rs`<br>`src/main.rs` | `service::tests::*`<br>`src/main.rs::tests::*` (SCM handler, heartbeat loop, live CLI mode) |
+| **Linux Telemetry Collectors & Preflight** | ✅ **Implemented & Verified** | `crates/kavach-sensors/src/linux_fanotify.rs`<br>`crates/kavach-sensors/src/linux_ebpf.rs`<br>`crates/kavach-sensors/src/linux_journal.rs`<br>`crates/kavach-sensors/src/linux_preflight.rs` | `kavach-ebpf/bpf/kavach_probes.bpf.c`, `cargo xtask build-ebpf`, `kavach-npu preflight` |
+| **Linux Least-Privilege Broker & Systemd** | ✅ **Implemented & Verified** | `crates/kavach-broker/src/lib.rs`<br>`crates/kavach-core/src/wire_v2.rs`<br>`src/service.rs` | `pidfd_open` + `/proc/<pid>/stat` anti-PID-reuse, `inet kavach` `nftables` (`flags timeout;`), `systemd-analyze verify` |
+| **Linux Event & Journald Subscriber** | ✅ **Implemented & Verified** | `crates/kavach-events/src/events.rs`<br>`crates/kavach-sensors/src/linux_journal.rs` | `events::tests::*`, `linux_journal::tests::*` |
+| **Windows Legacy Modules (Tier-2)** | ✅ **Gated (`#[cfg(windows)]`)** | `crates/kavach-firewall/src/*`<br>`crates/kavach-wsl/src/*`<br>`src/service.rs` | `#[cfg(windows)]` isolated, workspace compiles cleanly on Linux without regressions |
 | **Threat Injection Tooling** | ✅ **Implemented & Verified** | `tools/threat-injector/src/main.rs` | Synthetic entropy generator, burst simulator, lab mode scenarios |
 | **Model Bundle Packaging** | ✅ **Implemented & Verified** | `tools/kavach-pack/src/main.rs` | `onnx_builder::tests::*` (bundle manifest generation, signing, verification) |
 
@@ -88,9 +86,9 @@ This document provides a strictly verifiable, technical account of the current i
 - **Current State:** Neural network architectures (1D-CNN autoencoder, Dilated TCN, sequence embedding) are defined in `kavach-train`, and verified reference ONNX models are generated via pure Rust protobuf synthesis in `kavach-core`.
 - **Planned Target:** Supervised training and quantization on real-world malware corpora (ransomware detonation traces, Cobalt Strike beaconing captures, APT event sequences).
 
-#### 3. Linux Kernel eBPF Telemetry
-- **Current State:** The WSL guest agent (`kavach-wsl-guest`) collects audit records in user space and sends them over `AF_VSOCK`.
-- **Planned Target:** Native eBPF probe programs attached to `sys_enter_write` and `sys_enter_unlink` inside the WSL2 kernel.
+#### 3. Linux Kernel eBPF Telemetry & Physical XDNA 1 Verification
+- **Current State:** CO-RE `aya` eBPF probes (`kavach-ebpf/bpf/kavach_probes.bpf.c`, built via `cargo xtask build-ebpf`) and isolated `fanotify`/`journald` collectors (`kavach-sensors`) are implemented and verified alongside least-privilege `systemd` units and `kavach-broker` containment (`docs/adr/011-linux-ebpf-telemetry.md`, `docs/adr/012-linux-broker-containment.md`).
+- **Benchmarking & Hardware Dispatch:** Physical XDNA 1 (`aie2`) execution via XRT 2.25.37 is verified (`tools/npu-xrt-smoke`, `docs/benchmarks/linux-xdna1-crossover.md`), while `NativeCpuBaseline` remains active until future multi-layer quantized models exceed the ~125 µs XRT dispatch floor.
 
 ---
 

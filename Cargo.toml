@@ -73,3 +73,7 @@ harness = false
 name = "stress"
 harness = false
 
+[[bench]]
+name = "npu_baseline"
+harness = false
+
