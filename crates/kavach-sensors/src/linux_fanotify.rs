@@ -459,7 +459,9 @@ impl LiveFanotifyCollector {
             other => FanotifyInitError::Unsupported(other.to_string()),
         })?;
 
-        let mask = MaskFlags::FAN_CLOSE_WRITE | MaskFlags::FAN_MODIFY | MaskFlags::FAN_Q_OVERFLOW;
+        // Note: FAN_Q_OVERFLOW is an outgoing kernel notification event, not a valid fanotify_mark
+        // input mask (passing it in mark() can fail with EINVAL). The kernel delivers it automatically.
+        let mask = MaskFlags::FAN_CLOSE_WRITE | MaskFlags::FAN_MODIFY;
         for &root in watch_roots {
             let path = Path::new(root);
             if path.exists() {

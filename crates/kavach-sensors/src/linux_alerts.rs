@@ -77,13 +77,15 @@ pub struct AlertBroadcaster {
 }
 
 impl AlertBroadcaster {
-    /// Binds a non-blocking `0640` `AF_UNIX` alert socket at `path`.
+    /// Binds a non-blocking `0660` `AF_UNIX` alert socket at `path`.
+    /// Group `kavach` write access is required so `kavach-notify` user sessions can `connect(2)`
+    /// inside the `0750` `kavach:kavach` runtime directory without opening alerts to other users.
     /// Note: parent directories under `/run/kavach` must be pre-created by `systemd`
     /// (`RuntimeDirectory=kavach`); this function does not mkdir system paths.
     pub fn bind(path: &Path, rate_limit_ms: u64) -> std::io::Result<Self> {
         let _ = std::fs::remove_file(path);
         let listener = UnixListener::bind(path)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
         listener.set_nonblocking(true)?;
         Ok(Self {
             listener,

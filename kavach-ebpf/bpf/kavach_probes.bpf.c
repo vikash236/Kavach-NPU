@@ -22,8 +22,6 @@ static __u64 (*bpf_ktime_get_ns)(void) = (void *)5;
 static __u64 (*bpf_get_current_pid_tgid)(void) = (void *)14;
 static __u64 (*bpf_get_current_uid_gid)(void) = (void *)15;
 static long (*bpf_get_current_comm)(void *buf, __u32 size_of_buf) = (void *)16;
-static long (*bpf_probe_read_kernel)(void *dst, __u32 size, const void *unsafe_ptr) = (void *)113;
-static long (*bpf_probe_read_kernel_str)(void *dst, __u32 size, const void *unsafe_ptr) = (void *)115;
 
 // Fixed 96-byte wire event matching crates/kavach-sensors/src/linux_ebpf.rs.
 struct kavach_bpf_event {
@@ -79,14 +77,12 @@ static __always_inline struct kavach_bpf_event *reserve_event(__u16 kind) {
 
 SEC("tracepoint/sched/sched_process_exec")
 int handle_sched_process_exec(struct trace_event_raw_sched_process_exec *ctx) {
+    (void)ctx;
     struct kavach_bpf_event *ev = reserve_event(1);
     if (!ev) {
         return 0;
     }
-    __u32 loc = ctx->__data_loc_filename;
-    __u16 offset = (__u16)(loc & 0xFFFF);
-    const char *filename = (const char *)ctx + offset;
-    bpf_probe_read_kernel_str(ev->comm_or_path, sizeof(ev->comm_or_path), filename);
+    bpf_get_current_comm(ev->comm_or_path, sizeof(ev->comm_or_path));
     bpf_ringbuf_submit(ev, 0);
     return 0;
 }
@@ -117,12 +113,12 @@ int handle_tcp_probe(struct trace_event_raw_tcp_probe *ctx) {
 
     if (ctx->family == AF_INET) {
         // sockaddr_in: family(2) + port(2) + sin_addr(4) at offset 4.
-        bpf_probe_read_kernel(ev->src_ip, 4, ctx->saddr + 4);
-        bpf_probe_read_kernel(ev->dst_ip, 4, ctx->daddr + 4);
+        __builtin_memcpy(ev->src_ip, &ctx->saddr[4], 4);
+        __builtin_memcpy(ev->dst_ip, &ctx->daddr[4], 4);
     } else if (ctx->family == AF_INET6) {
         // sockaddr_in6: family(2) + port(2) + flowinfo(4) + sin6_addr(16) at offset 8.
-        bpf_probe_read_kernel(ev->src_ip, 16, ctx->saddr + 8);
-        bpf_probe_read_kernel(ev->dst_ip, 16, ctx->daddr + 8);
+        __builtin_memcpy(ev->src_ip, &ctx->saddr[8], 16);
+        __builtin_memcpy(ev->dst_ip, &ctx->daddr[8], 16);
     }
     bpf_get_current_comm(ev->comm_or_path, sizeof(ev->comm_or_path));
     bpf_ringbuf_submit(ev, 0);

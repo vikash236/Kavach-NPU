@@ -388,6 +388,7 @@ CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH
 AmbientCapabilities=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH
 ProtectSystem=strict
 ReadOnlyPaths=/
+ReadWritePaths=/run/kavach
 PrivateTmp=yes
 PrivateDevices=yes
 RestrictAddressFamilies=AF_UNIX
@@ -508,7 +509,7 @@ After=kavach-broker.socket
 
 [Service]
 Type=simple
-ExecStart={bin} --socket /run/kavach/broker.sock
+ExecStart={bin} --socket /run/kavach/broker.sock --allow-user kavach
 ExecStopPost=-/usr/sbin/nft delete table inet kavach
 Restart=on-failure
 RestartSec=5s
@@ -782,6 +783,7 @@ mod tests {
         let fanotify = &units[1];
         assert_eq!(fanotify.filename, linux_service::FANOTIFY_UNIT);
         assert!(fanotify.content.contains("CAP_SYS_ADMIN"));
+        assert!(fanotify.content.contains("ReadWritePaths=/run/kavach"));
         assert!(!fanotify.content.contains("LimitMEMLOCK=infinity"));
         assert!(!fanotify.content.contains("CAP_KILL"));
         assert!(!fanotify.content.contains("CAP_NET_ADMIN"));
@@ -810,6 +812,7 @@ mod tests {
                 .contains("ListenStream=/run/kavach/broker.sock")
         );
         assert_eq!(broker_units[1].filename, linux_service::BROKER_SERVICE_UNIT);
+        assert!(broker_units[1].content.contains("--allow-user kavach"));
         assert!(broker_units[1].content.contains("CAP_KILL CAP_NET_ADMIN"));
         assert!(
             broker_units[1]

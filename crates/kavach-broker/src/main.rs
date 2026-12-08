@@ -9,6 +9,39 @@ fn now_unix_ms() -> u64 {
 }
 
 #[cfg(target_os = "linux")]
+fn resolve_allowed_uid(args: &[String]) -> Result<u32, String> {
+    if let Some(raw_uid) = args
+        .windows(2)
+        .find(|w| w[0] == "--allow-uid")
+        .map(|w| &w[1])
+    {
+        return raw_uid
+            .parse::<u32>()
+            .map_err(|e| format!("invalid --allow-uid '{raw_uid}': {e}"));
+    }
+    if let Some(username) = args
+        .windows(2)
+        .find(|w| w[0] == "--allow-user")
+        .map(|w| &w[1])
+    {
+        return nix::unistd::User::from_name(username)
+            .map_err(|e| format!("failed to look up --allow-user '{username}': {e}"))?
+            .map(|u| u.uid.as_raw())
+            .ok_or_else(|| format!("--allow-user '{username}' does not exist"));
+    }
+    if nix::unistd::Uid::current().is_root() {
+        return nix::unistd::User::from_name("kavach")
+            .map_err(|e| format!("failed to look up default 'kavach' user: {e}"))?
+            .map(|u| u.uid.as_raw())
+            .ok_or_else(|| {
+                "running as root without --allow-uid/--allow-user and user 'kavach' does not exist"
+                    .to_string()
+            });
+    }
+    Ok(nix::unistd::Uid::current().as_raw())
+}
+
+#[cfg(target_os = "linux")]
 fn run_broker() {
     use kavach_broker::nftables::{
         apply_nft_script, render_init_table_script, render_teardown_table_script,
@@ -39,11 +72,16 @@ fn run_broker() {
         .map(|w| PathBuf::from(&w[1]))
         .unwrap_or_else(|| PathBuf::from(DEFAULT_BROKER_SOCKET_PATH));
 
-    let allowed_uid = args
-        .windows(2)
-        .find(|w| w[0] == "--allow-uid")
-        .and_then(|w| w[1].parse::<u32>().ok())
-        .unwrap_or_else(|| nix::unistd::Uid::current().as_raw());
+    let allowed_uid = match resolve_allowed_uid(&args) {
+        Ok(uid) => uid,
+        Err(e) => {
+            eprintln!(
+                "{{\"level\":\"error\",\"event\":\"broker_uid_resolve_failed\",\"error\":\"{}\"}}",
+                e.replace('"', "'")
+            );
+            std::process::exit(1);
+        }
+    };
 
     let execute_mutations = cfg!(feature = "active-containment");
 
@@ -153,5 +191,34 @@ fn main() {
     {
         eprintln!("kavach-broker is only supported on Linux.");
         std::process::exit(1);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::resolve_allowed_uid;
+
+    #[test]
+    fn test_resolve_allowed_uid_explicit_and_errors() {
+        let args = vec![
+            "kavach-broker".to_string(),
+            "--allow-uid".to_string(),
+            "1042".to_string(),
+        ];
+        assert_eq!(resolve_allowed_uid(&args).unwrap(), 1042);
+
+        let root_args = vec![
+            "kavach-broker".to_string(),
+            "--allow-user".to_string(),
+            "root".to_string(),
+        ];
+        assert_eq!(resolve_allowed_uid(&root_args).unwrap(), 0);
+
+        let bad_user = vec![
+            "kavach-broker".to_string(),
+            "--allow-user".to_string(),
+            "definitely_missing_kavach_user_xyz".to_string(),
+        ];
+        assert!(resolve_allowed_uid(&bad_user).is_err());
     }
 }
