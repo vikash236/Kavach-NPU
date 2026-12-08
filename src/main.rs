@@ -1486,7 +1486,13 @@ fn main() {
                             .windows(2)
                             .find(|w| w[0] == "--ebpf-obj")
                             .map(|w| w[1].as_str());
-                        match service::manager::render_units_to_dir(out_dir, bin_path, ebpf_obj) {
+                        let with_broker = args.iter().any(|a| a == "--with-broker");
+                        match service::manager::render_units_to_dir(
+                            out_dir,
+                            bin_path,
+                            ebpf_obj,
+                            with_broker,
+                        ) {
                             Ok(msg) => println!("{msg}"),
                             Err(e) => {
                                 eprintln!("Error rendering systemd units: {e}");

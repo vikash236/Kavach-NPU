@@ -309,6 +309,8 @@ pub mod linux_service {
     pub const FANOTIFY_UNIT: &str = "kavach-fanotify-collector.service";
     pub const EBPF_UNIT: &str = "kavach-ebpf-collector.service";
     pub const NOTIFY_USER_UNIT: &str = "kavach-notify.service";
+    pub const BROKER_SOCKET_UNIT: &str = "kavach-broker.socket";
+    pub const BROKER_SERVICE_UNIT: &str = "kavach-broker.service";
     pub const DEFAULT_EBPF_INSTALL_OBJ: &str = "/usr/local/lib/kavach/kavach_probes.bpf.o";
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -478,13 +480,79 @@ WantedBy=graphical-session.target
             },
         ]
     }
+
+    /// Generates opt-in Phase 4 `kavach-broker.socket` and `kavach-broker.service` units.
+    pub fn render_broker_systemd_units(broker_bin_path: &Path) -> Vec<LinuxUnitSpec> {
+        let bin = broker_bin_path.display();
+        let socket_unit = r#"[Unit]
+Description=Kavach-NPU Privileged Broker Socket Activation
+
+[Socket]
+ListenStream=/run/kavach/broker.sock
+SocketUser=kavach
+SocketGroup=kavach
+SocketMode=0660
+DirectoryMode=0750
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
+"#
+        .to_string();
+
+        let service_unit = format!(
+            r#"[Unit]
+Description=Kavach-NPU Privileged Enforcement Broker (Active Containment)
+Requires=kavach-broker.socket
+After=kavach-broker.socket
+
+[Service]
+Type=simple
+ExecStart={bin} --socket /run/kavach/broker.sock
+ExecStopPost=-/usr/sbin/nft delete table inet kavach
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=10s
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_KILL CAP_NET_ADMIN
+AmbientCapabilities=CAP_KILL CAP_NET_ADMIN
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target
+"#
+        );
+
+        vec![
+            LinuxUnitSpec {
+                filename: BROKER_SOCKET_UNIT,
+                is_user_unit: false,
+                content: socket_unit,
+            },
+            LinuxUnitSpec {
+                filename: BROKER_SERVICE_UNIT,
+                is_user_unit: false,
+                content: service_unit,
+            },
+        ]
+    }
 }
 
 /// Linux `systemd` service lifecycle manager (`install`, `uninstall`, `start`, `stop`, `status`, `render`).
 #[cfg(target_os = "linux")]
 pub mod manager {
     use super::linux_service::{
-        DEFAULT_EBPF_INSTALL_OBJ, EBPF_UNIT, FANOTIFY_UNIT, OBSERVER_UNIT, render_systemd_units,
+        DEFAULT_EBPF_INSTALL_OBJ, EBPF_UNIT, FANOTIFY_UNIT, OBSERVER_UNIT,
+        render_broker_systemd_units, render_systemd_units,
     };
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -537,13 +605,21 @@ pub mod manager {
         out_dir: Option<&Path>,
         bin_path: Option<&str>,
         ebpf_obj_path: Option<&str>,
+        with_broker: bool,
     ) -> Result<String, String> {
         let exe = match bin_path {
             Some(p) => PathBuf::from(p),
             None => std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?,
         };
         let obj = PathBuf::from(ebpf_obj_path.unwrap_or(DEFAULT_EBPF_INSTALL_OBJ));
-        let units = render_systemd_units(&exe, &obj);
+        let mut units = render_systemd_units(&exe, &obj);
+        if with_broker {
+            let broker_bin = exe
+                .parent()
+                .map(|dir| dir.join("kavach-broker"))
+                .unwrap_or_else(|| PathBuf::from("/usr/local/bin/kavach-broker"));
+            units.extend(render_broker_systemd_units(&broker_bin));
+        }
 
         if let Some(dir) = out_dir {
             std::fs::create_dir_all(dir)
@@ -722,5 +798,26 @@ mod tests {
         assert_eq!(notify.filename, linux_service::NOTIFY_USER_UNIT);
         assert!(notify.is_user_unit);
         assert!(notify.content.contains("notify-agent"));
+
+        let broker_units = linux_service::render_broker_systemd_units(std::path::Path::new(
+            "/usr/local/bin/kavach-broker",
+        ));
+        assert_eq!(broker_units.len(), 2);
+        assert_eq!(broker_units[0].filename, linux_service::BROKER_SOCKET_UNIT);
+        assert!(
+            broker_units[0]
+                .content
+                .contains("ListenStream=/run/kavach/broker.sock")
+        );
+        assert_eq!(broker_units[1].filename, linux_service::BROKER_SERVICE_UNIT);
+        assert!(broker_units[1].content.contains("CAP_KILL CAP_NET_ADMIN"));
+        assert!(
+            broker_units[1]
+                .content
+                .contains("nft delete table inet kavach")
+        );
+        assert!(!broker_units[1].content.contains("CAP_SYS_ADMIN"));
+        assert!(!broker_units[1].content.contains("CAP_BPF"));
+        assert!(!broker_units[1].content.contains("LimitMEMLOCK=infinity"));
     }
 }

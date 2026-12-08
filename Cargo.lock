@@ -518,6 +518,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kavach-broker"
+version = "0.3.0-alpha"
+dependencies = [
+ "kavach-core",
+ "libc",
+ "nix",
+ "signal-hook",
+]
+
+[[package]]
 name = "kavach-core"
 version = "0.3.0-alpha"
 dependencies = [

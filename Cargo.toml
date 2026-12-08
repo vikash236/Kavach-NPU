@@ -8,6 +8,7 @@ publish = false
 [workspace]
 members = [
     "crates/kavach-core",
+    "crates/kavach-broker",
     "crates/kavach-tripwire",
     "crates/kavach-beacon",
     "crates/kavach-firewall",

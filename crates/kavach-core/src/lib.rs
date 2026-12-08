@@ -19,6 +19,7 @@ pub mod npu;
 pub mod npu_backend;
 pub mod tensor;
 pub mod wire;
+pub mod wire_v2;
 pub use allowlist::{
     AllowlistEntry, AllowlistError, AllowlistManifest, AuthenticodeIdentity, ElfIdentity,
     LINUX_WATCH_ROOTS, is_linux_watch_excluded, is_linux_watch_path,
@@ -37,6 +38,10 @@ pub use tensor::{
     quantize_f32_to_i8,
 };
 pub use wire::{MAX_EXPIRY_WINDOW_MS, SUPPORTED_PROTOCOL_MAJOR, VERDICT_WIRE_SIZE, WireError};
+pub use wire_v2::{
+    MAX_NETWORK_TTL_SECONDS, NetworkQuarantineSpec, PlatformKind, SUPPORTED_PROTOCOL_V2_MAJOR,
+    VERDICT_V2_WIRE_SIZE, VerdictV2, VerdictV2Action, WireV2Error,
+};
 
 /// A requested response, evaluated by the privileged broker under ADR 002 and ADR 003.
 #[repr(u8)]
