@@ -10,6 +10,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub fn default_socket_path() -> PathBuf {
+    if let Some(override_path) = std::env::var_os("KAVACH_OBSERVER_SOCKET")
+        && !override_path.is_empty()
+    {
+        return PathBuf::from(override_path);
+    }
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .map(|dir| dir.join("kavach-observer.sock"))
@@ -75,10 +80,9 @@ pub struct UnixVerdictServer {
 }
 
 impl UnixVerdictServer {
+    /// Binds the `AF_UNIX` observer socket with `0600` permissions.
+    /// Note: `/run/kavach` must be pre-created by `systemd` (`RuntimeDirectory=kavach`).
     pub fn bind(path: &Path) -> std::io::Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let _ = std::fs::remove_file(path);
         let listener = UnixListener::bind(path)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;

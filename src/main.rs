@@ -610,6 +610,11 @@ pub fn run_live_sentinel_daemon(config: &KavachConfig) {
 
 #[cfg(target_os = "linux")]
 fn default_journal_cursor_path() -> std::path::PathBuf {
+    if let Some(state_dir) = std::env::var_os("STATE_DIRECTORY")
+        && !state_dir.is_empty()
+    {
+        return std::path::PathBuf::from(state_dir).join("journal-cursor.json");
+    }
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(std::path::PathBuf::from)
         .map(|dir| dir.join("kavach-journal-cursor.json"))
@@ -1262,7 +1267,7 @@ SUBCOMMANDS:
     ebpf-collector [--obj PATH] [--socket PATH] [--continuous]  Run isolated CAP_BPF/CAP_PERFMON eBPF collector
     fanotify-collector [--socket PATH] [--continuous]  Run isolated CAP_SYS_ADMIN fanotify mount collector
     notify-agent [--socket PATH] [--once]  Subscribe to Linux observer AF_UNIX alerts in user session
-    service <ACTION>                Manage Windows Service (install, uninstall, start, stop, status, run)
+    service <ACTION>                Manage OS Service (install, uninstall, start, stop, status, run, render)
     --help, -h                      Print this help information
 "#
     );
@@ -1456,15 +1461,48 @@ fn main() {
                             std::process::exit(1);
                         }
                     }
-                    #[cfg(not(windows))]
+                    #[cfg(target_os = "linux")]
                     {
-                        eprintln!("Windows Service dispatcher is only supported on Windows.");
+                        run_live_sentinel_daemon_ext(&config, true, 0);
+                    }
+                    #[cfg(all(not(windows), not(target_os = "linux")))]
+                    {
+                        eprintln!("Service runner is only supported on Linux and Windows.");
+                        std::process::exit(1);
+                    }
+                }
+                "render" => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        let out_dir = args
+                            .windows(2)
+                            .find(|w| w[0] == "--dir")
+                            .map(|w| std::path::Path::new(&w[1]));
+                        let bin_path = args
+                            .windows(2)
+                            .find(|w| w[0] == "--bin")
+                            .map(|w| w[1].as_str());
+                        let ebpf_obj = args
+                            .windows(2)
+                            .find(|w| w[0] == "--ebpf-obj")
+                            .map(|w| w[1].as_str());
+                        match service::manager::render_units_to_dir(out_dir, bin_path, ebpf_obj) {
+                            Ok(msg) => println!("{msg}"),
+                            Err(e) => {
+                                eprintln!("Error rendering systemd units: {e}");
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        eprintln!("systemd unit rendering is only supported on Linux.");
                         std::process::exit(1);
                     }
                 }
                 other => {
                     eprintln!(
-                        "Unknown service action: {}. Expected install, uninstall, start, stop, status, or run.",
+                        "Unknown service action: {}. Expected install, uninstall, start, stop, status, run, or render.",
                         other
                     );
                     std::process::exit(1);

@@ -158,7 +158,8 @@ pub mod win_service {
     }
 }
 
-/// SCM service management commands (cross-platform interface).
+/// SCM service management commands (Windows).
+#[cfg(windows)]
 pub mod manager {
     use super::*;
     use std::process::Command;
@@ -299,6 +300,355 @@ pub mod manager {
     }
 }
 
+/// Linux split `systemd` unit generator and lifecycle manager per ADR 010.
+#[cfg(target_os = "linux")]
+pub mod linux_service {
+    use std::path::Path;
+
+    pub const OBSERVER_UNIT: &str = "kavach-observer.service";
+    pub const FANOTIFY_UNIT: &str = "kavach-fanotify-collector.service";
+    pub const EBPF_UNIT: &str = "kavach-ebpf-collector.service";
+    pub const NOTIFY_USER_UNIT: &str = "kavach-notify.service";
+    pub const DEFAULT_EBPF_INSTALL_OBJ: &str = "/usr/local/lib/kavach/kavach_probes.bpf.o";
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct LinuxUnitSpec {
+        pub filename: &'static str,
+        pub is_user_unit: bool,
+        pub content: String,
+    }
+
+    /// Generates the 4 hardened split `systemd` units for Linux Observer Mode.
+    pub fn render_systemd_units(bin_path: &Path, ebpf_obj_path: &Path) -> Vec<LinuxUnitSpec> {
+        let bin = bin_path.display();
+        let ebpf_obj = ebpf_obj_path.display();
+
+        let observer = format!(
+            r#"[Unit]
+Description=Kavach-NPU Linux Observer Sentinel (Unprivileged Detector)
+After=systemd-journald.service
+Wants=systemd-journald.service
+
+[Service]
+Type=simple
+User=kavach
+Group=kavach
+SupplementaryGroups=render systemd-journal
+RuntimeDirectory=kavach
+RuntimeDirectoryMode=0750
+StateDirectory=kavach
+StateDirectoryMode=0750
+Environment=KAVACH_OBSERVER_SOCKET=/run/kavach/observer.sock
+Environment=KAVACH_ALERT_SOCKET=/run/kavach/alerts.sock
+Environment=KAVACH_FANOTIFY_SOCKET=/run/kavach/fanotify.sock
+Environment=KAVACH_EBPF_SOCKET=/run/kavach/ebpf.sock
+ExecStart={bin} service run
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=10s
+MemoryMax=75M
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=no
+RestrictAddressFamilies=AF_UNIX
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target
+"#
+        );
+
+        let fanotify = format!(
+            r#"[Unit]
+Description=Kavach-NPU Isolated fanotify Mount Collector
+BindsTo=kavach-observer.service
+After=kavach-observer.service
+
+[Service]
+Type=simple
+User=kavach
+Group=kavach
+Environment=KAVACH_FANOTIFY_SOCKET=/run/kavach/fanotify.sock
+ExecStart={bin} fanotify-collector --socket /run/kavach/fanotify.sock --continuous
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=10s
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH
+AmbientCapabilities=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH
+ProtectSystem=strict
+ReadOnlyPaths=/
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallFilter=@system-service fanotify_init fanotify_mark
+SystemCallErrorNumber=EPERM
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target
+"#
+        );
+
+        let ebpf = format!(
+            r#"[Unit]
+Description=Kavach-NPU Isolated eBPF Tracepoint Collector
+BindsTo=kavach-observer.service
+After=kavach-observer.service
+
+[Service]
+Type=simple
+User=kavach
+Group=kavach
+Environment=KAVACH_EBPF_SOCKET=/run/kavach/ebpf.sock
+ExecStart={bin} ebpf-collector --obj {ebpf_obj} --socket /run/kavach/ebpf.sock --continuous
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=10s
+LimitMEMLOCK=infinity
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON
+AmbientCapabilities=CAP_BPF CAP_PERFMON
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallFilter=@system-service bpf perf_event_open
+SystemCallErrorNumber=EPERM
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target
+"#
+        );
+
+        let notify = format!(
+            r#"[Unit]
+Description=Kavach-NPU User-Session Desktop Alert Notifier
+After=graphical-session.target
+
+[Service]
+Type=simple
+Environment=KAVACH_ALERT_SOCKET=/run/kavach/alerts.sock
+ExecStart={bin} notify-agent --socket /run/kavach/alerts.sock
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=graphical-session.target
+"#
+        );
+
+        vec![
+            LinuxUnitSpec {
+                filename: OBSERVER_UNIT,
+                is_user_unit: false,
+                content: observer,
+            },
+            LinuxUnitSpec {
+                filename: FANOTIFY_UNIT,
+                is_user_unit: false,
+                content: fanotify,
+            },
+            LinuxUnitSpec {
+                filename: EBPF_UNIT,
+                is_user_unit: false,
+                content: ebpf,
+            },
+            LinuxUnitSpec {
+                filename: NOTIFY_USER_UNIT,
+                is_user_unit: true,
+                content: notify,
+            },
+        ]
+    }
+}
+
+/// Linux `systemd` service lifecycle manager (`install`, `uninstall`, `start`, `stop`, `status`, `render`).
+#[cfg(target_os = "linux")]
+pub mod manager {
+    use super::linux_service::{
+        DEFAULT_EBPF_INSTALL_OBJ, EBPF_UNIT, FANOTIFY_UNIT, OBSERVER_UNIT, render_systemd_units,
+    };
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    const SYSTEM_UNIT_DIR: &str = "/etc/systemd/system";
+    const USER_UNIT_DIR: &str = "/etc/systemd/user";
+
+    fn run_systemctl(args: &[&str]) -> Result<String, String> {
+        let output = Command::new("systemctl")
+            .args(args)
+            .output()
+            .map_err(|e| format!("failed to execute systemctl {}: {e}", args.join(" ")))?;
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if output.status.success() {
+            Ok(stdout)
+        } else {
+            Err(format!(
+                "systemctl {} failed: {stdout} {stderr}",
+                args.join(" ")
+            ))
+        }
+    }
+
+    fn ensure_kavach_user() -> Result<(), String> {
+        let check = Command::new("id").arg("kavach").output();
+        if let Ok(out) = check
+            && out.status.success()
+        {
+            return Ok(());
+        }
+        let status = Command::new("useradd")
+            .args([
+                "--system",
+                "--no-create-home",
+                "--shell",
+                "/usr/sbin/nologin",
+                "kavach",
+            ])
+            .status()
+            .map_err(|e| format!("failed to run useradd kavach: {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("useradd kavach exited with status {status}"))
+        }
+    }
+
+    pub fn render_units_to_dir(
+        out_dir: Option<&Path>,
+        bin_path: Option<&str>,
+        ebpf_obj_path: Option<&str>,
+    ) -> Result<String, String> {
+        let exe = match bin_path {
+            Some(p) => PathBuf::from(p),
+            None => std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?,
+        };
+        let obj = PathBuf::from(ebpf_obj_path.unwrap_or(DEFAULT_EBPF_INSTALL_OBJ));
+        let units = render_systemd_units(&exe, &obj);
+
+        if let Some(dir) = out_dir {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("mkdir {} failed: {e}", dir.display()))?;
+            let mut written = Vec::new();
+            for unit in units {
+                let target = dir.join(unit.filename);
+                std::fs::write(&target, &unit.content)
+                    .map_err(|e| format!("write {} failed: {e}", target.display()))?;
+                written.push(target.display().to_string());
+            }
+            Ok(format!(
+                "Rendered systemd units:\n  {}",
+                written.join("\n  ")
+            ))
+        } else {
+            let mut out = String::new();
+            for unit in units {
+                out.push_str(&format!(
+                    "# === {} ({}) ===\n{}\n",
+                    unit.filename,
+                    if unit.is_user_unit { "user" } else { "system" },
+                    unit.content
+                ));
+            }
+            Ok(out)
+        }
+    }
+
+    pub fn install_service(binary_path: Option<&str>) -> Result<String, String> {
+        ensure_kavach_user()?;
+        let exe = match binary_path {
+            Some(p) => PathBuf::from(p),
+            None => std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?,
+        };
+        let units = render_systemd_units(&exe, Path::new(DEFAULT_EBPF_INSTALL_OBJ));
+        for unit in units {
+            let dir = if unit.is_user_unit {
+                USER_UNIT_DIR
+            } else {
+                SYSTEM_UNIT_DIR
+            };
+            std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {dir} failed: {e}"))?;
+            let target = Path::new(dir).join(unit.filename);
+            std::fs::write(&target, &unit.content)
+                .map_err(|e| format!("write {} failed: {e}", target.display()))?;
+        }
+        run_systemctl(&["daemon-reload"])?;
+        run_systemctl(&["enable", OBSERVER_UNIT, FANOTIFY_UNIT, EBPF_UNIT])?;
+        Ok(format!(
+            "Installed and enabled split systemd units ({OBSERVER_UNIT}, {FANOTIFY_UNIT}, {EBPF_UNIT})."
+        ))
+    }
+
+    pub fn uninstall_service() -> Result<String, String> {
+        let _ = stop_service();
+        let _ = run_systemctl(&["disable", EBPF_UNIT, FANOTIFY_UNIT, OBSERVER_UNIT]);
+        for path in [
+            Path::new(SYSTEM_UNIT_DIR).join(OBSERVER_UNIT),
+            Path::new(SYSTEM_UNIT_DIR).join(FANOTIFY_UNIT),
+            Path::new(SYSTEM_UNIT_DIR).join(EBPF_UNIT),
+            Path::new(USER_UNIT_DIR).join(super::linux_service::NOTIFY_USER_UNIT),
+        ] {
+            if path.exists() {
+                std::fs::remove_file(&path)
+                    .map_err(|e| format!("remove {} failed: {e}", path.display()))?;
+            }
+        }
+        run_systemctl(&["daemon-reload"])?;
+        Ok("Uninstalled split Kavach-NPU systemd units.".to_string())
+    }
+
+    pub fn start_service() -> Result<String, String> {
+        run_systemctl(&["start", OBSERVER_UNIT, FANOTIFY_UNIT, EBPF_UNIT])?;
+        Ok("Started Kavach-NPU observer and isolated collectors.".to_string())
+    }
+
+    pub fn stop_service() -> Result<String, String> {
+        run_systemctl(&["stop", EBPF_UNIT, FANOTIFY_UNIT, OBSERVER_UNIT])?;
+        Ok("Stopped Kavach-NPU observer and isolated collectors.".to_string())
+    }
+
+    pub fn query_status() -> Result<String, String> {
+        let output = Command::new("systemctl")
+            .args([
+                "status",
+                "--no-pager",
+                OBSERVER_UNIT,
+                FANOTIFY_UNIT,
+                EBPF_UNIT,
+            ])
+            .output()
+            .map_err(|e| format!("failed to execute systemctl status: {e}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if !stdout.is_empty() {
+            Ok(stdout)
+        } else if !stderr.is_empty() {
+            Ok(stderr)
+        } else {
+            Ok("systemd units not installed.".to_string())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,5 +681,46 @@ mod tests {
         let wide_unicode = win_service::to_wide_null("कवच");
         assert_eq!(wide_unicode.last(), Some(&0));
         assert!(wide_unicode.len() >= 4);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_linux_split_systemd_units_least_privilege() {
+        let units = linux_service::render_systemd_units(
+            std::path::Path::new("/usr/local/bin/kavach-npu"),
+            std::path::Path::new("/usr/local/lib/kavach/kavach_probes.bpf.o"),
+        );
+        assert_eq!(units.len(), 4);
+
+        let observer = &units[0];
+        assert_eq!(observer.filename, linux_service::OBSERVER_UNIT);
+        assert!(!observer.is_user_unit);
+        assert!(observer.content.contains("User=kavach"));
+        assert!(observer.content.contains("RuntimeDirectory=kavach"));
+        assert!(observer.content.contains("StateDirectory=kavach"));
+        assert!(observer.content.contains("CapabilityBoundingSet=\n"));
+        assert!(observer.content.contains("MemoryMax=75M"));
+        assert!(!observer.content.contains("LimitMEMLOCK=infinity"));
+        assert!(!observer.content.contains("CAP_SYS_ADMIN"));
+
+        let fanotify = &units[1];
+        assert_eq!(fanotify.filename, linux_service::FANOTIFY_UNIT);
+        assert!(fanotify.content.contains("CAP_SYS_ADMIN"));
+        assert!(!fanotify.content.contains("LimitMEMLOCK=infinity"));
+        assert!(!fanotify.content.contains("CAP_KILL"));
+        assert!(!fanotify.content.contains("CAP_NET_ADMIN"));
+
+        let ebpf = &units[2];
+        assert_eq!(ebpf.filename, linux_service::EBPF_UNIT);
+        assert!(ebpf.content.contains("CAP_BPF CAP_PERFMON"));
+        assert!(ebpf.content.contains("LimitMEMLOCK=infinity"));
+        assert!(!ebpf.content.contains("CAP_SYS_ADMIN"));
+        assert!(!ebpf.content.contains("CAP_KILL"));
+        assert!(!ebpf.content.contains("CAP_NET_ADMIN"));
+
+        let notify = &units[3];
+        assert_eq!(notify.filename, linux_service::NOTIFY_USER_UNIT);
+        assert!(notify.is_user_unit);
+        assert!(notify.content.contains("notify-agent"));
     }
 }
