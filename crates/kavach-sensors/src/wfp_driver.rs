@@ -53,7 +53,7 @@ impl WfpDriver {
             return Err("cannot suspend PID 0 (System Idle Process)".to_string());
         }
 
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "active-containment"))]
         {
             use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
             use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SUSPEND_RESUME};
@@ -97,9 +97,10 @@ impl WfpDriver {
             }
         }
 
-        #[cfg(not(windows))]
+        #[cfg(not(all(windows, feature = "active-containment")))]
         {
-            Ok(())
+            let _ = pid;
+            Err("active containment is not compiled into this binary".to_string())
         }
     }
 

@@ -19,7 +19,10 @@ pub mod npu;
 pub mod npu_backend;
 pub mod tensor;
 pub mod wire;
-pub use allowlist::{AllowlistEntry, AllowlistError, AllowlistManifest, AuthenticodeIdentity};
+pub use allowlist::{
+    AllowlistEntry, AllowlistError, AllowlistManifest, AuthenticodeIdentity, ElfIdentity,
+    LINUX_WATCH_ROOTS, is_linux_watch_excluded, is_linux_watch_path,
+};
 pub use config::{
     AllowlistConfig, ConfigError, ContainmentConfig, KavachConfig, ModelConfig, WslConfig,
 };

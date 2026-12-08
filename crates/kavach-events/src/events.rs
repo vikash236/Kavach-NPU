@@ -10,6 +10,30 @@ pub const EVENT_SEQUENCE_WINDOW_SIZE: usize = 16;
 /// Number of features per event in the NPU Head 3 input tensor: [1, 16, 4].
 pub const EVENT_FEATURES_PER_ROW: usize = 4;
 
+/// OS-neutral event categories encoded by Head 3's rolling sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SecurityEventKind {
+    AuthSuccess,
+    AuthFailure,
+    ServiceOrUnitInstall,
+    AuditLogTampered,
+    SuspiciousScriptOrExec,
+    KernelFault,
+}
+
+impl SecurityEventKind {
+    pub fn severity_weight(self) -> f32 {
+        match self {
+            Self::AuthSuccess => 0.1,
+            Self::AuthFailure => 0.4,
+            Self::SuspiciousScriptOrExec => 0.6,
+            Self::ServiceOrUnitInstall => 0.8,
+            Self::KernelFault => 0.9,
+            Self::AuditLogTampered => 1.0,
+        }
+    }
+}
+
 /// Critical correlated Windows event identifiers monitored by Kavach.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -31,6 +55,17 @@ pub enum CriticalEventId {
 }
 
 impl CriticalEventId {
+    /// Maps Windows Event IDs to the OS-neutral Head 3 taxonomy.
+    pub fn security_kind(self) -> SecurityEventKind {
+        match self {
+            Self::LogonSuccess => SecurityEventKind::AuthSuccess,
+            Self::LogonFailure => SecurityEventKind::AuthFailure,
+            Self::ServiceInstall | Self::ServiceCreated => SecurityEventKind::ServiceOrUnitInstall,
+            Self::AuditLogCleared => SecurityEventKind::AuditLogTampered,
+            Self::PowerShellScriptBlock => SecurityEventKind::SuspiciousScriptOrExec,
+            Self::BugCheck => SecurityEventKind::KernelFault,
+        }
+    }
     /// Attempts to parse a raw Windows Event ID into a CriticalEventId.
     pub fn from_u32(val: u32) -> Option<Self> {
         match val {
@@ -47,14 +82,7 @@ impl CriticalEventId {
 
     /// Normalized category weight for NPU feature encoding (0.0..=1.0).
     pub fn severity_weight(&self) -> f32 {
-        match self {
-            Self::LogonSuccess => 0.1,
-            Self::LogonFailure => 0.4,
-            Self::PowerShellScriptBlock => 0.6,
-            Self::ServiceCreated | Self::ServiceInstall => 0.8,
-            Self::BugCheck => 0.9,
-            Self::AuditLogCleared => 1.0,
-        }
+        self.security_kind().severity_weight()
     }
 }
 
@@ -62,6 +90,16 @@ impl CriticalEventId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecurityEventRecord {
     pub event_id: CriticalEventId,
+    pub timestamp_unix_ms: u64,
+    pub process_id: u32,
+    pub subject_user: String,
+    pub target_resource: String,
+}
+
+/// Linux-originated event normalized without inventing a Windows event ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxSecurityEventRecord {
+    pub kind: SecurityEventKind,
     pub timestamp_unix_ms: u64,
     pub process_id: u32,
     pub subject_user: String,
@@ -116,6 +154,27 @@ impl EventSequenceTracker {
         self.events.push_back(record.clone());
 
         self.correlate_recent(&record)
+    }
+
+    pub fn record_linux_event(
+        &mut self,
+        record: LinuxSecurityEventRecord,
+    ) -> Option<EventAnomalyAlert> {
+        let event_id = match record.kind {
+            SecurityEventKind::AuthSuccess => CriticalEventId::LogonSuccess,
+            SecurityEventKind::AuthFailure => CriticalEventId::LogonFailure,
+            SecurityEventKind::ServiceOrUnitInstall => CriticalEventId::ServiceInstall,
+            SecurityEventKind::AuditLogTampered => CriticalEventId::AuditLogCleared,
+            SecurityEventKind::SuspiciousScriptOrExec => CriticalEventId::PowerShellScriptBlock,
+            SecurityEventKind::KernelFault => CriticalEventId::BugCheck,
+        };
+        self.record_event(SecurityEventRecord {
+            event_id,
+            timestamp_unix_ms: record.timestamp_unix_ms,
+            process_id: record.process_id,
+            subject_user: record.subject_user,
+            target_resource: record.target_resource,
+        })
     }
 
     /// Returns the number of events currently held in the window.
@@ -317,5 +376,21 @@ mod tests {
         let matrix = tracker.build_tensor_matrix();
         assert_eq!(matrix.len(), EVENT_SEQUENCE_WINDOW_SIZE);
         assert_eq!(matrix[0].len(), EVENT_FEATURES_PER_ROW);
+    }
+
+    #[test]
+    fn test_linux_event_maps_into_head_three_sequence() {
+        let mut tracker = EventSequenceTracker::new();
+        let alert = tracker.record_linux_event(LinuxSecurityEventRecord {
+            kind: SecurityEventKind::AuditLogTampered,
+            timestamp_unix_ms: 1,
+            process_id: 7,
+            subject_user: "root".into(),
+            target_resource: "audit.log".into(),
+        });
+        assert!(matches!(
+            alert.map(|entry| entry.pattern),
+            Some(CorrelationPattern::AuditLogTampering)
+        ));
     }
 }

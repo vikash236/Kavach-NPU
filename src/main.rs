@@ -60,11 +60,12 @@ pub fn collect_status(config: &KavachConfig) -> SystemStatusReport {
             "tripwire.engine: ACTIVE (50ms sliding window, suspension_threshold=3, ransomware_entropy_threshold={:.2})",
             ENTROPY_RANSOMWARE_THRESHOLD
         ),
-        format!(
-            "beacon.tcn_engine: ACTIVE (32-packet ring, jitter_cv_max=0.35, min_interval=100ms)"
-        ),
-        format!("events.subscriber: ACTIVE (16-event rolling sequence, critical_id_tracking=true)"),
-        format!("firewall.broker: ACTIVE (wfp_dynamic_quarantine=enabled, replay_cache_ttl=60s)"),
+        "beacon.tcn_engine: ACTIVE (32-packet ring, jitter_cv_max=0.35, min_interval=100ms)"
+            .to_string(),
+        "events.subscriber: ACTIVE (16-event rolling sequence, critical_id_tracking=true)"
+            .to_string(),
+        "firewall.broker: ACTIVE (wfp_dynamic_quarantine=enabled, replay_cache_ttl=60s)"
+            .to_string(),
         format!(
             "wsl.bridge: READY (af_vsock=listener_ready, clock_skew_tolerance={}ms)",
             config.wsl.clock_sync_interval_seconds * 1000
@@ -602,10 +603,65 @@ pub fn run_live_sentinel_daemon_ext(config: &KavachConfig, continuous: bool, max
     println!("Sentinel loop heartbeat cycle complete. Telemetry intact.");
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 pub fn run_live_sentinel_daemon(config: &KavachConfig) {
-    println!("Live ETW / WFP sensors are only supported on Windows hosts.");
-    run_sentinel_daemon(config);
+    run_live_sentinel_daemon_ext(config, false, 3);
+}
+
+#[cfg(target_os = "linux")]
+pub fn run_live_sentinel_daemon_ext(_config: &KavachConfig, continuous: bool, max_ticks: usize) {
+    use kavach_sensors::{UnixVerdictServer, default_socket_path};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, stop.clone());
+    let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, stop.clone());
+    let socket_path = default_socket_path();
+    let server = match UnixVerdictServer::bind(&socket_path) {
+        Ok(server) => server,
+        Err(error) => {
+            eprintln!(
+                "{{\"level\":\"error\",\"event\":\"observer_socket_bind\",\"error\":\"{}\"}}",
+                error
+            );
+            return;
+        }
+    };
+    if server.set_nonblocking(true).is_err() {
+        eprintln!("{{\"level\":\"error\",\"event\":\"observer_socket_nonblocking\"}}");
+        return;
+    }
+    println!(
+        "{{\"level\":\"info\",\"event\":\"observer_started\",\"mode\":\"observer_only\",\"inference\":\"CPU_BASELINE\"}}"
+    );
+    let mut ticks = 0usize;
+    while !stop.load(Ordering::Relaxed) && (continuous || ticks < max_ticks) {
+        ticks += 1;
+        match server.accept_once() {
+            Ok(peer) => println!(
+                "{{\"level\":\"info\",\"event\":\"verdict_observed\",\"pid\":{},\"uid\":{},\"action\":\"denied_observer_mode\"}}",
+                peer.pid, peer.uid
+            ),
+            Err(kavach_core::DispatchError::BrokerUnreachable) => {}
+            Err(error) => eprintln!(
+                "{{\"level\":\"warn\",\"event\":\"verdict_rejected\",\"reason\":\"{:?}\"}}",
+                error
+            ),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    println!(
+        "{{\"level\":\"info\",\"event\":\"observer_stopped\",\"ticks\":{}}}",
+        ticks
+    );
+    let _ = std::fs::remove_file(socket_path);
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
+pub fn run_live_sentinel_daemon(_config: &KavachConfig) {
+    println!("Live sensors are not available on this host.");
 }
 
 fn print_usage() {
@@ -667,10 +723,17 @@ fn main() {
         }
         "daemon" => {
             if args.iter().any(|a| a == "--live") {
-                let continuous = args.iter().any(|a| a == "--continuous" || a == "-c");
                 #[cfg(windows)]
-                run_live_sentinel_daemon_ext(&config, continuous, 3);
-                #[cfg(not(windows))]
+                {
+                    let continuous = args.iter().any(|a| a == "--continuous" || a == "-c");
+                    run_live_sentinel_daemon_ext(&config, continuous, 3);
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let continuous = args.iter().any(|a| a == "--continuous" || a == "-c");
+                    run_live_sentinel_daemon_ext(&config, continuous, 3);
+                }
+                #[cfg(all(not(windows), not(target_os = "linux")))]
                 run_live_sentinel_daemon(&config);
             } else {
                 run_sentinel_daemon(&config);
@@ -774,7 +837,10 @@ mod tests {
         let output = format!("{}", report);
         assert!(output.contains("Kavach-NPU status: ACTIVE"));
         assert!(output.contains("model.bundle: kavach_multitask_int8.onnx"));
+        #[cfg(feature = "active-containment")]
         assert!(output.contains("enforcement: ENABLED"));
+        #[cfg(not(feature = "active-containment"))]
+        assert!(output.contains("enforcement: OBSERVER_ONLY"));
         assert!(output.contains("telemetry: CPU_BASELINE"));
     }
 

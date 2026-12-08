@@ -88,6 +88,42 @@ pub struct AuthenticodeIdentity {
     pub thumbprint_sha256: String,
 }
 
+/// Linux executable identity used alongside (not instead of) Windows Authenticode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElfIdentity {
+    pub sha256: String,
+    pub canonical_path: String,
+    pub package: Option<String>,
+    pub cgroup_scope: Option<String>,
+}
+
+/// Observer roots approved for future Linux sensors.
+pub const LINUX_WATCH_ROOTS: [&str; 3] = ["/home", "/etc", "/opt"];
+
+/// Returns true for virtual, source-control, cache, or build paths excluded from observation.
+pub fn is_linux_watch_excluded(path: &std::path::Path) -> bool {
+    let text = path.to_string_lossy();
+    text == "/proc"
+        || text.starts_with("/proc/")
+        || text == "/sys"
+        || text.starts_with("/sys/")
+        || path.components().any(|component| {
+            matches!(
+                component.as_os_str().to_str(),
+                Some("target") | Some(".git") | Some(".cache")
+            )
+        })
+}
+
+/// Returns whether a path belongs to an approved root and is not excluded.
+pub fn is_linux_watch_path(path: &std::path::Path) -> bool {
+    !path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+        && !is_linux_watch_excluded(path)
+        && LINUX_WATCH_ROOTS.iter().any(|root| path.starts_with(root))
+}
+
 /// A single allowlist rule entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AllowlistEntry {
@@ -391,5 +427,45 @@ mod tests {
 
         let err = AllowlistManifest::parse_and_verify(json.as_bytes(), &verifying).unwrap_err();
         assert!(matches!(err, AllowlistError::DisallowedAction { .. }));
+    }
+
+    #[test]
+    fn test_linux_watch_roots_and_exclusions() {
+        assert!(is_linux_watch_path(std::path::Path::new(
+            "/home/user/document"
+        )));
+        assert!(is_linux_watch_path(std::path::Path::new(
+            "/etc/ssh/sshd_config"
+        )));
+        assert!(!is_linux_watch_path(std::path::Path::new(
+            "/home/user/project/target/debug/app"
+        )));
+        assert!(!is_linux_watch_path(std::path::Path::new(
+            "/proc/self/status"
+        )));
+        assert!(!is_linux_watch_path(std::path::Path::new(
+            "/var/log/messages"
+        )));
+        assert!(!is_linux_watch_path(std::path::Path::new(
+            "/home/user/../proc/self/status"
+        )));
+        assert!(!is_linux_watch_path(std::path::Path::new(
+            "/home/user/target/../secret"
+        )));
+    }
+
+    #[test]
+    fn test_elf_identity_json_roundtrip() {
+        let identity = ElfIdentity {
+            sha256: "aa".repeat(32),
+            canonical_path: "/usr/bin/tool".into(),
+            package: Some("tool:amd64".into()),
+            cgroup_scope: Some("user.slice".into()),
+        };
+        let json = serde_json::to_string(&identity).expect("serialize");
+        assert_eq!(
+            serde_json::from_str::<ElfIdentity>(&json).expect("deserialize"),
+            identity
+        );
     }
 }

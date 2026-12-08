@@ -5,6 +5,10 @@ edition = "2024"
 license = "MIT"
 publish = false
 
+[features]
+default = []
+active-containment = []
+
 [dependencies]
 kavach-core = { path = "../kavach-core" }
 kavach-tripwire = { path = "../kavach-tripwire" }
@@ -12,6 +16,9 @@ kavach-beacon = { path = "../kavach-beacon" }
 kavach-events = { path = "../kavach-events" }
 kavach-firewall = { path = "../kavach-firewall" }
 crossbeam-channel = "0.5"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.29", features = ["socket", "user"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

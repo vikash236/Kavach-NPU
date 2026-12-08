@@ -24,6 +24,7 @@ resolver = "3"
 [features]
 default = []
 npu-hardware = ["kavach-core/npu-hardware"]
+active-containment = ["kavach-core/active-containment", "kavach-sensors/active-containment"]
 
 [dependencies]
 kavach-core = { path = "crates/kavach-core" }
@@ -42,6 +43,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Services",
     "Win32_System_Threading",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+kavach-sensors = { path = "crates/kavach-sensors" }
+signal-hook = "0.3"
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }

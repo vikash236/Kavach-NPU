@@ -1,18 +1,32 @@
 //! Windows ETW telemetry sensors, WFP driver bindings, and IPC broker per ADR 003.
 
+#[cfg(windows)]
 pub mod etw_event_log;
+#[cfg(windows)]
 pub mod etw_kernel_file;
+#[cfg(windows)]
 pub mod etw_tcpip;
+#[cfg(target_os = "linux")]
+pub mod linux_observer;
+#[cfg(windows)]
 pub mod pipe_broker;
+#[cfg(windows)]
 pub mod wfp_driver;
 
+#[cfg(windows)]
 pub use etw_event_log::EventLogConsumer;
+#[cfg(windows)]
 pub use etw_kernel_file::{KernelFileConsumer, KernelFileEvent};
+#[cfg(windows)]
 pub use etw_tcpip::{TcpipConsumer, TcpipPacketEvent};
+#[cfg(target_os = "linux")]
+pub use linux_observer::{UnixVerdictServer, default_socket_path};
+#[cfg(windows)]
 pub use pipe_broker::{KAVACH_BROKER_PIPE_NAME, PipeBrokerServer, PipeVerdictDispatcher};
+#[cfg(windows)]
 pub use wfp_driver::WfpDriver;
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use kavach_beacon::{FlowKey, PacketDirection, TcnEngine};

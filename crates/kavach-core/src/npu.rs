@@ -149,13 +149,23 @@ impl NpuSession {
                     }
                 };
                 format!(
-                    "Kavach-NPU status: ACTIVE\nmodel.bundle: {}\nmodel.version: {}\nmodel.rollback_generation: {}\nmodel.opset: {}\nexecution.provider: {}\nhardware.npu_detected: {}\nenforcement: ENABLED\ntelemetry: {}\n",
+                    "Kavach-NPU status: ACTIVE\nmodel.bundle: {}\nmodel.version: {}\nmodel.rollback_generation: {}\nmodel.opset: {}\nexecution.provider: {}\nhardware.npu_detected: {}\nhardware.driver: {}\nhardware.runtime: {}\nenforcement: {}\ntelemetry: {}\n",
                     manifest.onnx.file,
                     manifest.bundle_version,
                     manifest.rollback_generation,
                     manifest.onnx.opset,
                     hw.selected_backend,
                     hw.device_detected,
+                    hw.driver_version.as_deref().unwrap_or("NOT_DETECTED"),
+                    hw.runtime_bin_dir
+                        .as_ref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "MISSING".to_string()),
+                    if cfg!(feature = "active-containment") {
+                        "ENABLED"
+                    } else {
+                        "OBSERVER_ONLY"
+                    },
                     telemetry
                 )
             }
@@ -175,8 +185,10 @@ impl NpuSession {
                 };
 
                 format!(
-                    "Kavach-NPU status: DEGRADED_OBSERVER\nmodel.bundle: unavailable\nmodel.reason: {reason_code}\nmodel.expected_key_id: {expected_key_id}\nmodel.rollback_minimum: {rollback_minimum}\nexecution.provider: {}\nenforcement: DISABLED (model-driven actions denied)\ntelemetry: OBSERVER_ONLY\n",
-                    hw.selected_backend
+                    "Kavach-NPU status: DEGRADED_OBSERVER\nmodel.bundle: unavailable\nmodel.reason: {reason_code}\nmodel.expected_key_id: {expected_key_id}\nmodel.rollback_minimum: {rollback_minimum}\nexecution.provider: {}\nhardware.npu_detected: {}\nhardware.driver: {}\nenforcement: DISABLED (model-driven actions denied)\ntelemetry: OBSERVER_ONLY\n",
+                    hw.selected_backend,
+                    hw.device_detected,
+                    hw.driver_version.as_deref().unwrap_or("NOT_DETECTED")
                 )
             }
         }

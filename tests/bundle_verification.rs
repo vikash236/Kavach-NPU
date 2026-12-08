@@ -33,7 +33,10 @@ fn test_npu_session_active_transitions() {
 
     let report = session.format_status_report();
     assert!(report.contains("Kavach-NPU status: ACTIVE"));
+    #[cfg(feature = "active-containment")]
     assert!(report.contains("enforcement: ENABLED"));
+    #[cfg(not(feature = "active-containment"))]
+    assert!(report.contains("enforcement: OBSERVER_ONLY"));
     assert!(report.contains("telemetry: CPU_BASELINE"));
 }
 

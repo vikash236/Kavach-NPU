@@ -77,39 +77,53 @@ impl NpuHardwareInfo {
 /// 1. Local workspace `npu_runtime/` folder
 /// 2. System `RYZEN_AI_INSTALLATION_PATH`
 pub fn resolve_npu_paths() -> (Option<PathBuf>, Option<PathBuf>) {
-    // 1. Check local workspace npu_runtime
-    let candidates = [
-        // Workspace relative
-        PathBuf::from("npu_runtime"),
-        // Parent relative (e.g. running from a crate dir)
-        PathBuf::from("../npu_runtime"),
-        PathBuf::from("../../npu_runtime"),
-    ];
-
-    for base in &candidates {
-        let bin_candidate = base.join("ryzen_ai_deployment/runtimes/win-x64/native");
-        let xclbin_candidate = base.join("NPU_RAI_376_WHQL/npu_mcdm_stack_prod/1x4.xclbin");
-
-        if bin_candidate.join("onnxruntime.dll").is_file() && xclbin_candidate.is_file() {
-            return (
-                Some(bin_candidate.canonicalize().unwrap_or(bin_candidate)),
-                Some(xclbin_candidate.canonicalize().unwrap_or(xclbin_candidate)),
-            );
+    #[cfg(target_os = "linux")]
+    {
+        let runtime = PathBuf::from("/opt/xilinx/xrt");
+        let version = runtime.join("version.json");
+        if version.is_file() {
+            (Some(runtime), None)
+        } else {
+            (None, None)
         }
     }
 
-    // 2. Check RYZEN_AI_INSTALLATION_PATH environment variable
-    if let Ok(sdk_env) = std::env::var("RYZEN_AI_INSTALLATION_PATH") {
-        let sdk_path = PathBuf::from(sdk_env);
-        let bin_candidate = sdk_path.join("bin");
-        let xclbin_candidate = sdk_path.join("voe-4.0-win_amd64/xclbins/phoenix/1x4.xclbin");
+    #[cfg(not(target_os = "linux"))]
+    {
+        // 1. Check local workspace npu_runtime
+        let candidates = [
+            // Workspace relative
+            PathBuf::from("npu_runtime"),
+            // Parent relative (e.g. running from a crate dir)
+            PathBuf::from("../npu_runtime"),
+            PathBuf::from("../../npu_runtime"),
+        ];
 
-        if bin_candidate.join("onnxruntime.dll").is_file() && xclbin_candidate.is_file() {
-            return (Some(bin_candidate), Some(xclbin_candidate));
+        for base in &candidates {
+            let bin_candidate = base.join("ryzen_ai_deployment/runtimes/win-x64/native");
+            let xclbin_candidate = base.join("NPU_RAI_376_WHQL/npu_mcdm_stack_prod/1x4.xclbin");
+
+            if bin_candidate.join("onnxruntime.dll").is_file() && xclbin_candidate.is_file() {
+                return (
+                    Some(bin_candidate.canonicalize().unwrap_or(bin_candidate)),
+                    Some(xclbin_candidate.canonicalize().unwrap_or(xclbin_candidate)),
+                );
+            }
         }
-    }
 
-    (None, None)
+        // 2. Check RYZEN_AI_INSTALLATION_PATH environment variable
+        if let Ok(sdk_env) = std::env::var("RYZEN_AI_INSTALLATION_PATH") {
+            let sdk_path = PathBuf::from(sdk_env);
+            let bin_candidate = sdk_path.join("bin");
+            let xclbin_candidate = sdk_path.join("voe-4.0-win_amd64/xclbins/phoenix/1x4.xclbin");
+
+            if bin_candidate.join("onnxruntime.dll").is_file() && xclbin_candidate.is_file() {
+                return (Some(bin_candidate), Some(xclbin_candidate));
+            }
+        }
+
+        (None, None)
+    }
 }
 
 /// Initializes the ONNX Runtime dynamic library from the specified path.
@@ -642,7 +656,27 @@ fn check_npu_hardware_device() -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn check_npu_hardware_device() -> bool {
+    if !std::path::Path::new("/dev/accel/accel0").exists()
+        && !std::path::Path::new("/sys/class/accel/accel0").exists()
+    {
+        return false;
+    }
+    std::fs::read_dir("/sys/bus/pci/devices")
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .any(|entry| {
+            let vendor = std::fs::read_to_string(entry.path().join("vendor")).ok();
+            let device = std::fs::read_to_string(entry.path().join("device")).ok();
+            vendor.as_deref().map(str::trim) == Some("0x1022")
+                && device.as_deref().map(str::trim) == Some("0x1502")
+        })
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
 fn check_npu_hardware_device() -> bool {
     false
 }
@@ -667,7 +701,26 @@ fn check_npu_driver_version() -> Option<String> {
     None
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn check_npu_driver_version() -> Option<String> {
+    std::fs::read_to_string("/sys/module/amdxdna/version")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            std::fs::read_to_string("/proc/modules")
+                .ok()
+                .and_then(|modules| {
+                    modules
+                        .lines()
+                        .find(|line| line.starts_with("amdxdna "))
+                        .and_then(|line| line.split_whitespace().nth(2))
+                        .map(ToOwned::to_owned)
+                })
+        })
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
 fn check_npu_driver_version() -> Option<String> {
     None
 }
