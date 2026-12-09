@@ -82,9 +82,10 @@ This document provides a strictly verifiable, technical account of the current i
 
 ### 3.2 Architectural Targets & In-Development Features
 
-#### 1. Deep Learning Neural Weights & Training Pipeline
-- **Current State:** Neural network architectures (1D-CNN autoencoder, Dilated TCN, sequence embedding) are defined in `kavach-train`, and verified reference ONNX models are generated via pure Rust protobuf synthesis in `kavach-core`.
-- **Planned Target:** Supervised training and quantization on real-world malware corpora (ransomware detonation traces, Cobalt Strike beaconing captures, APT event sequences).
+#### 1. Deep Learning Neural Weights & Training Pipeline (`kavach-train`, ADR 013 Step B)
+- **Current State:** Pure-Rust, zero-Python, zero-`unsafe` Stage-2 INT8 training, calibration, and crossover harness is implemented in `kavach-train/` (`docs/adr/013-stage2-model-architecture.md`). On Ryzen 7 7840HS Zen 4 CPU (`--release`), `Head 2A` (`[256, 128, 64, 1]`, `41,024` MACs) executes in **`3.78 µs`** (`B=1`) / **`3.84 µs/op`** (`B=64`) while lifting sparse-encryption test recall from Stage-1's `0.433` to `1.000` (`precision=0.938`, `benign_high_entropy_fpr=0.062`, `FP32-vs-INT8 max_diff=0.0016`), and `Head 2B` (`[1024, 128, 64, 1]`, `139,328` MACs) executes in **`9.40 µs`** (`B=1`).
+- **ADR 013 Go/No-Go Verdict (`docs/benchmarks/stage2-cpu-evaluation.md`):** Both Stage-2 models (and a synthetic `671,808`-MAC `head2b_heavy_int8` probe at **`44.37 µs`**) fall well below the ~124 µs XDNA 1 XRT sync floor (`go_no_go_for_step_a_npu_kernel = false`), so Kavach stays on the Pure-Rust CPU baseline rather than prematurely compiling custom XDNA 1 `.xclbin` kernels.
+- **Planned Target:** Train on captured real-world Linux `fanotify`/`eBPF`/ransomware detonation traces (replacing the synthetic positive share of `stage2-host-split-2026q4`), and only open Step A (XDNA 1 `mlir-aie` offload) if a future Stage-3 workload exceeds the ADR 013 `>= 250 µs` sync / `>= 100 µs/item` `B=64` CPU crossover gate.
 
 #### 3. Linux Kernel eBPF Telemetry & Physical XDNA 1 Verification
 - **Current State:** CO-RE `aya` `raw_tp` eBPF probes (`kavach-ebpf/bpf/kavach_probes.bpf.c`, built via `cargo xtask build-ebpf`) and isolated `fanotify`/`journald` collectors (`kavach-sensors`) are implemented and verified alongside least-privilege `systemd` units and `kavach-broker` containment (`docs/adr/011-ebpf-telemetry-boundary.md`, `docs/adr/012-linux-broker-containment.md`).

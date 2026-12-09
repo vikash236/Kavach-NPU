@@ -608,6 +608,14 @@ dependencies = [
 [[package]]
 name = "kavach-train"
 version = "0.3.0-alpha"
+dependencies = [
+ "hex",
+ "kavach-core",
+ "kavach-tripwire",
+ "serde",
+ "serde_json",
+ "sha2",
+]
 
 [[package]]
 name = "kavach-tripwire"
