@@ -80,3 +80,28 @@ JSON exact latency snapshot (`cargo run --release -p kavach-train -- --heavy --j
 Every Stage-2 INT8 classifier (`3.77 µs` and `9.39 µs`)—and even a synthetic ~5×–16× wider stress probe (`head2b_heavy_int8`, `671,808` MACs, `44.69 µs`)—executes well below XDNA 1 XRT's measured ~124 µs sync dispatch floor and 42.49 µs/item pipelined `B=64` floor on Zen 4 CPU.
 
 Per **ADR 013 Section 4**, Kavach retains the **Pure-Rust CPU Stage-2 baseline** (`QuantizedMlp`) and does **NOT** trigger Step A (`mlir-aie`/IRON `.xclbin` kernel compilation) unless a future multi-megabyte Stage-3 architecture clears the CPU crossover gate.
+
+---
+
+## 6. Toolchain & Upstream Compiler Baseline Note (2026-12-09)
+
+- **Host Rust / LLVM:** `rustc 1.99.1` (`2026-10-13`, bundled with **LLVM 23.1.1**); eBPF C probes compile via Ubuntu `clang 21.1.8`.
+- **Latest Upstream Stable (Dec 2026):** **Rust 1.100.1** (Nov 27, 2026; uses LLVM 23) and **LLVM 23.1.7** (Dec 1, 2026). Rust `1.101.0` is scheduled for Dec 24, 2026.
+- **Recent `znver4` Scheduler Fixes (`llvm-project` `main`):** The Dec 2026 `llvm-exegesis` Zen 4 scheduling fixes target **LLVM 24 development** (`release/24.x` branches Jan 2027, expected Feb/Mar 2027), so neither `rustc 1.99.1` nor `1.100.1` includes them yet. Revisit `-C target-cpu=znver4` benchmarks after Rust adopts LLVM 24.
+- **Step A Toolchain Note:** Should a future Stage-3 workload clear the CPU crossover gate, **AMD MLIR-AIE 1.5** (`IRON` JIT, `AIEVec`, and improved `OpenFIFO` lowering) is noted as the preferred open-source XDNA kernel path.
+
+### 6.1 Quiet Mode vs. Performance Mode (`Generic x86_64` vs. `-C target-cpu=znver4`, `LLVM 23.1.1`)
+
+Pinned thermal/power profile measurements on this `Ryzen 7 7840HS` host (`cargo bench --bench npu_baseline` and `cargo run --release -p kavach-train -- --heavy`):
+
+| Workload | Quiet Generic | Quiet `znver4` | Performance Generic | Performance `znver4` |
+| :--- | :--- | :--- | :--- | :--- |
+| Stage-1 `all_3heads_tick_232B` | `81.68 ns` | `78.93 ns` | `35.62 ns` | `34.75 ns` |
+| Stage-1 `head2_batch64_8192B` | `2.092 µs` | `2.091 µs` | `941.04 ns` | `942.78 ns` |
+| `synthetic_int8_gemv_256x256` | `4.850 µs` | `4.851 µs` | `2.201 µs` | `2.199 µs` |
+| `synthetic_int8_gemm_128x128x128` | `163.19 µs` | `163.24 µs` | `146.95 µs` | `149.74 µs` |
+| Stage-2 `head2a_standard_int8` (`B=1` / `B=64`) | `3.78 / 3.78 µs` | `3.77 / 3.77 µs` | `1.72 / 1.73 µs` | `1.81 / 1.85 µs` |
+| Stage-2 `head2b_standard_int8` (`B=1` / `B=64`) | `9.28 / 9.28 µs` | `9.30 / 9.29 µs` | `4.25 / 4.26 µs` | `4.49 / 4.30 µs` |
+| Stage-2 `head2b_heavy_int8` (`B=1` / `B=64`) | `43.90 / 44.32 µs` | `44.02 / 43.99 µs` | `21.43 / 21.30 µs` | `20.23 / 20.29 µs` |
+
+Result: Even in Quiet Mode, Stage 1 (`~80 ns`) and Stage 2 (`3.77–9.30 µs`) stay orders of magnitude under both the `< 2 ms` SLA and XRT's `~124 µs` NPU launch floor; `-C target-cpu=znver4` yields `0–5%` delta on `LLVM 23.1.1` (and `+1.9%` slight GEMM regression in Performance Mode), so default builds stay generic until LLVM 24 lands.
