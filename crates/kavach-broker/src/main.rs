@@ -42,13 +42,43 @@ fn resolve_allowed_uid(args: &[String]) -> Result<u32, String> {
 }
 
 #[cfg(target_os = "linux")]
+fn load_verified_allowlist(
+    path: &std::path::Path,
+) -> Result<Option<kavach_core::AllowlistManifest>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("failed reading allowlist {}: {e}", path.display()))?;
+    let verifying_key = kavach_core::pinned_reference_verifying_key();
+    let manifest = kavach_core::AllowlistManifest::parse_and_verify(&bytes, &verifying_key)
+        .map_err(|e| format!("allowlist verification failed ({}): {e}", path.display()))?;
+    Ok(Some(manifest))
+}
+
+#[cfg(all(target_os = "linux", feature = "active-containment"))]
+fn thaw_pid(pid: u32, expected_ticks: Option<u64>) -> Result<(), String> {
+    use kavach_broker::sys_containment::{containment_exec::VerifiedPidFd, read_proc_starttime};
+    let ticks = match expected_ticks {
+        Some(t) => t,
+        None => read_proc_starttime(pid)?,
+    };
+    let pfd = VerifiedPidFd::open_verified(pid, ticks)?;
+    pfd.send_signal(libc::SIGCONT)
+}
+
+#[cfg(all(target_os = "linux", not(feature = "active-containment")))]
+fn thaw_pid(_pid: u32, _expected_ticks: Option<u64>) -> Result<(), String> {
+    Err("active-containment feature is not compiled into kavach-broker".to_string())
+}
+
+#[cfg(target_os = "linux")]
 fn run_broker() {
     use kavach_broker::nftables::{
         apply_nft_script, render_init_table_script, render_teardown_table_script,
     };
     use kavach_broker::policy::LinuxBrokerPolicy;
     use kavach_broker::server::{DEFAULT_BROKER_SOCKET_PATH, LinuxBrokerServer};
-    use kavach_broker::sys_containment::containment_exec::VerifiedPidFd;
     use kavach_core::config::KavachConfig;
     use kavach_core::npu::{NpuSession, NpuState};
     use std::path::PathBuf;
@@ -64,6 +94,34 @@ fn run_broker() {
             cfg!(feature = "active-containment")
         );
         return;
+    }
+
+    if args.get(1).map(String::as_str) == Some("thaw") {
+        let Some(pid) = args
+            .windows(2)
+            .find(|w| w[0] == "--pid")
+            .and_then(|w| w[1].parse::<u32>().ok())
+        else {
+            eprintln!("Usage: kavach-broker thaw --pid <PID> [--start-ticks <TICKS>]");
+            std::process::exit(2);
+        };
+        let ticks = args
+            .windows(2)
+            .find(|w| w[0] == "--start-ticks")
+            .and_then(|w| w[1].parse::<u64>().ok());
+        match thaw_pid(pid, ticks) {
+            Ok(()) => {
+                println!("{{\"level\":\"info\",\"event\":\"broker_thawed\",\"pid\":{pid}}}");
+                return;
+            }
+            Err(e) => {
+                eprintln!(
+                    "{{\"level\":\"error\",\"event\":\"broker_thaw_failed\",\"pid\":{pid},\"error\":\"{}\"}}",
+                    e.replace('"', "'")
+                );
+                std::process::exit(1);
+            }
+        }
     }
 
     let socket_path = args
@@ -86,6 +144,22 @@ fn run_broker() {
     let execute_mutations = cfg!(feature = "active-containment");
 
     let config = KavachConfig::safe_defaults();
+    let allowlist_path = args
+        .windows(2)
+        .find(|w| w[0] == "--allowlist")
+        .map(|w| PathBuf::from(&w[1]))
+        .unwrap_or_else(|| config.allowlist.manifest_path.clone());
+    let loaded_allowlist = match load_verified_allowlist(&allowlist_path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!(
+                "{{\"level\":\"error\",\"event\":\"allowlist_verify_failed\",\"error\":\"{}\"}}",
+                e.replace('"', "'")
+            );
+            std::process::exit(1);
+        }
+    };
+
     let npu_session = NpuSession::from_config(&config, &kavach_core::PINNED_REFERENCE_PUBLIC_KEY);
     let (model_sha, is_degraded) = match npu_session.state() {
         NpuState::Active { manifest } => {
@@ -106,6 +180,7 @@ fn run_broker() {
         is_degraded,
         config.containment.suspend_action_ttl_seconds,
     );
+    policy.set_allowlist(loaded_allowlist);
 
     if execute_mutations && let Err(e) = apply_nft_script(&render_init_table_script()) {
         eprintln!(
@@ -139,10 +214,8 @@ fn run_broker() {
     while !stop.load(Ordering::Relaxed) {
         let now = now_unix_ms();
         for expired in policy.take_expired_suspensions(now) {
-            if execute_mutations
-                && let Ok(pfd) = VerifiedPidFd::open_verified(expired.pid, expired.start_ticks)
-            {
-                let _ = pfd.send_signal(libc::SIGCONT);
+            if execute_mutations {
+                let _ = thaw_pid(expired.pid, Some(expired.start_ticks));
             }
         }
         match server.accept_and_handle_once(&mut policy, now, execute_mutations) {

@@ -710,13 +710,8 @@ fn check_npu_driver_version() -> Option<String> {
         .or_else(|| {
             std::fs::read_to_string("/proc/modules")
                 .ok()
-                .and_then(|modules| {
-                    modules
-                        .lines()
-                        .find(|line| line.starts_with("amdxdna "))
-                        .and_then(|line| line.split_whitespace().nth(2))
-                        .map(ToOwned::to_owned)
-                })
+                .filter(|modules| modules.lines().any(|line| line.starts_with("amdxdna ")))
+                .map(|_| "loaded (version unknown)".to_string())
         })
 }
 

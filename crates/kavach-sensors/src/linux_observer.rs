@@ -56,6 +56,12 @@ impl VerdictDispatcher for UnixVerdictDispatcher {
         let mut stream =
             UnixStream::connect(&self.socket_path).map_err(|_| DispatchError::BrokerUnreachable)?;
         stream
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .map_err(|_| DispatchError::BrokerUnreachable)?;
+        stream
+            .set_write_timeout(Some(Duration::from_millis(50)))
+            .map_err(|_| DispatchError::BrokerUnreachable)?;
+        stream
             .write_all(&verdict.to_wire())
             .map_err(|_| DispatchError::BrokerUnreachable)?;
         let mut response = [0u8; 1];
@@ -77,6 +83,7 @@ impl VerdictDispatcher for UnixVerdictDispatcher {
 
 pub struct UnixVerdictServer {
     listener: UnixListener,
+    socket_path: PathBuf,
 }
 
 impl UnixVerdictServer {
@@ -86,7 +93,10 @@ impl UnixVerdictServer {
         let _ = std::fs::remove_file(path);
         let listener = UnixListener::bind(path)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        Ok(Self { listener })
+        Ok(Self {
+            listener,
+            socket_path: path.to_path_buf(),
+        })
     }
     pub fn accept_once(&self) -> Result<PeerIdentity, DispatchError> {
         let (mut stream, _) = self
@@ -122,6 +132,12 @@ impl UnixVerdictServer {
     }
     pub fn set_nonblocking(&self, value: bool) -> std::io::Result<()> {
         self.listener.set_nonblocking(value)
+    }
+}
+
+impl Drop for UnixVerdictServer {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket_path);
     }
 }
 

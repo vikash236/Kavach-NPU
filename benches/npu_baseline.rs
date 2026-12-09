@@ -87,7 +87,7 @@ fn bench_npu_cpu_baseline(c: &mut Criterion) {
                     }
                 }
             }
-            black_box(out[0])
+            black_box(&out);
         })
     });
 

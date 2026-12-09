@@ -97,6 +97,24 @@ pub struct ElfIdentity {
     pub cgroup_scope: Option<String>,
 }
 
+/// Computes lowercase hex SHA-256 of a local executable or file for Linux allowlist verification.
+pub fn sha256_file_hex(path: &std::path::Path) -> Result<String, std::io::Error> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 /// Observer roots approved for future Linux sensors.
 pub const LINUX_WATCH_ROOTS: [&str; 3] = ["/home", "/etc", "/opt"];
 
@@ -467,5 +485,15 @@ mod tests {
             serde_json::from_str::<ElfIdentity>(&json).expect("deserialize"),
             identity
         );
+    }
+
+    #[test]
+    fn test_sha256_file_hex_digest() {
+        let tmp = std::env::temp_dir().join(format!("kavach-sha-{}", std::process::id()));
+        std::fs::write(&tmp, b"kavach-elf-test").expect("write tmp");
+        let digest = sha256_file_hex(&tmp).expect("hash tmp");
+        let expected = hex::encode(Sha256::digest(b"kavach-elf-test"));
+        assert_eq!(digest, expected);
+        let _ = std::fs::remove_file(&tmp);
     }
 }

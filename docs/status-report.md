@@ -87,7 +87,8 @@ This document provides a strictly verifiable, technical account of the current i
 - **Planned Target:** Supervised training and quantization on real-world malware corpora (ransomware detonation traces, Cobalt Strike beaconing captures, APT event sequences).
 
 #### 3. Linux Kernel eBPF Telemetry & Physical XDNA 1 Verification
-- **Current State:** CO-RE `aya` eBPF probes (`kavach-ebpf/bpf/kavach_probes.bpf.c`, built via `cargo xtask build-ebpf`) and isolated `fanotify`/`journald` collectors (`kavach-sensors`) are implemented and verified alongside least-privilege `systemd` units and `kavach-broker` containment (`docs/adr/011-linux-ebpf-telemetry.md`, `docs/adr/012-linux-broker-containment.md`).
+- **Current State:** CO-RE `aya` `raw_tp` eBPF probes (`kavach-ebpf/bpf/kavach_probes.bpf.c`, built via `cargo xtask build-ebpf`) and isolated `fanotify`/`journald` collectors (`kavach-sensors`) are implemented and verified alongside least-privilege `systemd` units and `kavach-broker` containment (`docs/adr/011-ebpf-telemetry-boundary.md`, `docs/adr/012-linux-broker-containment.md`).
+- **Known Limitation (`comm_or_path` 31-Byte Cap):** `handle_sched_process_exec` reads `bprm->filename` (up to 31 bytes in the fixed 96-byte ring event, falling back to `comm`). Long executable paths (e.g., nested `/.cache/` subdirectories beyond 31 bytes) truncate until a dedicated variable-length or longer path buffer is added in a follow-up.
 - **Benchmarking & Hardware Dispatch:** Physical XDNA 1 (`aie2`) execution via XRT 2.25.37 is verified (`tools/npu-xrt-smoke`, `docs/benchmarks/linux-xdna1-crossover.md`), while `NativeCpuBaseline` remains active until future multi-layer quantized models exceed the ~125 µs XRT dispatch floor.
 
 ---

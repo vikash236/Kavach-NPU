@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Kavach-NPU CO-RE eBPF probes (stable kernel tracepoints only, per ADR 011).
+// Kavach-NPU CO-RE eBPF probes (raw_tp BTF attachment; zero tracefs /sys/kernel/tracing dependency).
 
 #include "vmlinux.h"
 
@@ -22,6 +22,11 @@ static __u64 (*bpf_ktime_get_ns)(void) = (void *)5;
 static __u64 (*bpf_get_current_pid_tgid)(void) = (void *)14;
 static __u64 (*bpf_get_current_uid_gid)(void) = (void *)15;
 static long (*bpf_get_current_comm)(void *buf, __u32 size_of_buf) = (void *)16;
+static long (*bpf_probe_read_kernel)(void *dst, __u32 size, const void *unsafe_ptr) = (void *)113;
+static long (*bpf_probe_read_kernel_str)(void *dst, __u32 size, const void *unsafe_ptr) = (void *)115;
+
+#define CORE_READ_INTO(dst, src, field) \
+    bpf_probe_read_kernel((dst), sizeof(*(dst)), __builtin_preserve_access_index(&(src)->field))
 
 // Fixed 96-byte wire event matching crates/kavach-sensors/src/linux_ebpf.rs.
 struct kavach_bpf_event {
@@ -75,20 +80,51 @@ static __always_inline struct kavach_bpf_event *reserve_event(__u16 kind) {
     return ev;
 }
 
-SEC("tracepoint/sched/sched_process_exec")
-int handle_sched_process_exec(struct trace_event_raw_sched_process_exec *ctx) {
-    (void)ctx;
+static __always_inline void fill_sock_fields(struct kavach_bpf_event *ev, const struct sock *sk) {
+    __u16 family = 0;
+    __u16 sport = 0;
+    __be16 dport_be = 0;
+
+    CORE_READ_INTO(&family, sk, __sk_common.skc_family);
+    CORE_READ_INTO(&sport, sk, __sk_common.skc_num);
+    CORE_READ_INTO(&dport_be, sk, __sk_common.skc_dport);
+
+    ev->family = family;
+    ev->sport = sport;
+    ev->dport = (__u16)__builtin_bswap16(dport_be);
+
+    if (family == AF_INET) {
+        CORE_READ_INTO(ev->src_ip, sk, __sk_common.skc_rcv_saddr);
+        CORE_READ_INTO(ev->dst_ip, sk, __sk_common.skc_daddr);
+    } else if (family == AF_INET6) {
+        CORE_READ_INTO(ev->src_ip, sk, __sk_common.skc_v6_rcv_saddr);
+        CORE_READ_INTO(ev->dst_ip, sk, __sk_common.skc_v6_daddr);
+    }
+}
+
+SEC("raw_tp/sched_process_exec")
+int handle_sched_process_exec(struct bpf_raw_tracepoint_args *ctx) {
     struct kavach_bpf_event *ev = reserve_event(1);
     if (!ev) {
         return 0;
     }
-    bpf_get_current_comm(ev->comm_or_path, sizeof(ev->comm_or_path));
+    const struct linux_binprm *bprm = (const struct linux_binprm *)ctx->args[2];
+    const char *filename = 0;
+    if (bprm) {
+        CORE_READ_INTO(&filename, bprm, filename);
+    }
+    if (filename) {
+        bpf_probe_read_kernel_str(ev->comm_or_path, sizeof(ev->comm_or_path), filename);
+    } else {
+        bpf_get_current_comm(ev->comm_or_path, sizeof(ev->comm_or_path));
+    }
     bpf_ringbuf_submit(ev, 0);
     return 0;
 }
 
-SEC("tracepoint/sched/sched_process_exit")
-int handle_sched_process_exit(struct trace_event_raw_sched_process_exit *ctx) {
+SEC("raw_tp/sched_process_exit")
+int handle_sched_process_exit(struct bpf_raw_tracepoint_args *ctx) {
+    (void)ctx;
     struct kavach_bpf_event *ev = reserve_event(2);
     if (!ev) {
         return 0;
@@ -98,51 +134,45 @@ int handle_sched_process_exit(struct trace_event_raw_sched_process_exit *ctx) {
     return 0;
 }
 
-SEC("tracepoint/tcp/tcp_probe")
-int handle_tcp_probe(struct trace_event_raw_tcp_probe *ctx) {
+SEC("raw_tp/tcp_probe")
+int handle_tcp_probe(struct bpf_raw_tracepoint_args *ctx) {
+    const struct sock *sk = (const struct sock *)ctx->args[0];
+    const struct sk_buff *skb = (const struct sk_buff *)ctx->args[1];
+    if (!sk) {
+        return 0;
+    }
     struct kavach_bpf_event *ev = reserve_event(3);
     if (!ev) {
         return 0;
     }
-    ev->family = ctx->family;
-    ev->sport = ctx->sport;
-    ev->dport = ctx->dport;
-    ev->payload_bytes = (__u32)ctx->data_len;
+    fill_sock_fields(ev, sk);
     ev->protocol = 6;
     ev->direction = 0;
-
-    if (ctx->family == AF_INET) {
-        // sockaddr_in: family(2) + port(2) + sin_addr(4) at offset 4.
-        __builtin_memcpy(ev->src_ip, &ctx->saddr[4], 4);
-        __builtin_memcpy(ev->dst_ip, &ctx->daddr[4], 4);
-    } else if (ctx->family == AF_INET6) {
-        // sockaddr_in6: family(2) + port(2) + flowinfo(4) + sin6_addr(16) at offset 8.
-        __builtin_memcpy(ev->src_ip, &ctx->saddr[8], 16);
-        __builtin_memcpy(ev->dst_ip, &ctx->daddr[8], 16);
+    if (skb) {
+        unsigned int pkt_len = 0;
+        CORE_READ_INTO(&pkt_len, skb, len);
+        ev->payload_bytes = (__u32)pkt_len;
     }
     bpf_get_current_comm(ev->comm_or_path, sizeof(ev->comm_or_path));
     bpf_ringbuf_submit(ev, 0);
     return 0;
 }
 
-SEC("tracepoint/sock/inet_sock_set_state")
-int handle_inet_sock_set_state(struct trace_event_raw_inet_sock_set_state *ctx) {
+SEC("raw_tp/inet_sock_set_state")
+int handle_inet_sock_set_state(struct bpf_raw_tracepoint_args *ctx) {
+    const struct sock *sk = (const struct sock *)ctx->args[0];
+    if (!sk) {
+        return 0;
+    }
     struct kavach_bpf_event *ev = reserve_event(4);
     if (!ev) {
         return 0;
     }
-    ev->family = ctx->family;
-    ev->protocol = ctx->protocol;
-    ev->sport = ctx->sport;
-    ev->dport = ctx->dport;
-    ev->new_state = (__u8)(ctx->newstate & 0xFF);
-    if (ctx->family == AF_INET) {
-        __builtin_memcpy(ev->src_ip, ctx->saddr, 4);
-        __builtin_memcpy(ev->dst_ip, ctx->daddr, 4);
-    } else if (ctx->family == AF_INET6) {
-        __builtin_memcpy(ev->src_ip, ctx->saddr_v6, 16);
-        __builtin_memcpy(ev->dst_ip, ctx->daddr_v6, 16);
-    }
+    fill_sock_fields(ev, sk);
+    __u16 proto = 0;
+    CORE_READ_INTO(&proto, sk, sk_protocol);
+    ev->protocol = proto;
+    ev->new_state = (__u8)(ctx->args[2] & 0xFF);
     bpf_get_current_comm(ev->comm_or_path, sizeof(ev->comm_or_path));
     bpf_ringbuf_submit(ev, 0);
     return 0;

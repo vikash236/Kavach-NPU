@@ -1,6 +1,10 @@
 //! Broker-side Protocol v2 policy, replay, sequence, and protected-target enforcement per ADR 012.
 
-use kavach_core::{DispatchError, NetworkQuarantineSpec, PlatformKind, VerdictV2, VerdictV2Action};
+use kavach_core::wire::MAX_EXPIRY_WINDOW_MS;
+use kavach_core::{
+    AllowlistManifest, DispatchError, NetworkQuarantineSpec, PlatformKind, VerdictV2,
+    VerdictV2Action,
+};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -9,6 +13,19 @@ pub const MAX_REPLAY_CACHE_ENTRIES: usize = 4096;
 
 /// Maximum tracked suspended process entries.
 pub const MAX_SUSPENDED_RECORDS: usize = 1024;
+
+/// Maximum distinct detector instances tracked before denying unknown active IDs.
+pub const MAX_TRACKED_INSTANCES: usize = 256;
+
+/// Time after which an inactive detector instance's sequence entry is stale and reclaimable (1 hour).
+/// Exceeds `MAX_EXPIRY_WINDOW_MS` + replay grace so reclaimed IDs cannot replay valid verdicts.
+pub const MAX_INSTANCE_STALE_MS: u64 = 3_600_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InstanceSeqState {
+    last_seq: u64,
+    last_seen_ms: u64,
+}
 
 /// Check whether an IP address is protected from quarantine (loopback, unspecified, link-local).
 pub fn is_protected_ip(ip: IpAddr) -> bool {
@@ -93,7 +110,8 @@ pub struct LinuxBrokerPolicy {
     observer_pid: Option<u32>,
     replay_order: VecDeque<[u8; 16]>,
     replay_cache: HashMap<[u8; 16], u64>,
-    instance_last_seq: HashMap<[u8; 16], u64>,
+    instance_last_seq: HashMap<[u8; 16], InstanceSeqState>,
+    allowlist: Option<AllowlistManifest>,
     suspended: Vec<SuspendedProcessRecord>,
     suspend_ttl_ms: u64,
 }
@@ -118,6 +136,7 @@ impl LinuxBrokerPolicy {
             replay_order: VecDeque::with_capacity(MAX_REPLAY_CACHE_ENTRIES),
             replay_cache: HashMap::with_capacity(MAX_REPLAY_CACHE_ENTRIES),
             instance_last_seq: HashMap::new(),
+            allowlist: None,
             suspended: Vec::new(),
             suspend_ttl_ms: (suspend_ttl_seconds as u64) * 1000,
         }
@@ -125,6 +144,10 @@ impl LinuxBrokerPolicy {
 
     pub fn set_observer_pid(&mut self, pid: Option<u32>) {
         self.observer_pid = pid;
+    }
+
+    pub fn set_allowlist(&mut self, allowlist: Option<AllowlistManifest>) {
+        self.allowlist = allowlist;
     }
 
     pub fn suspended_records(&self) -> &[SuspendedProcessRecord] {
@@ -174,6 +197,18 @@ impl LinuxBrokerPolicy {
         target_cgroup: Option<&str>,
         now_unix_ms: u64,
     ) -> Result<BrokerDecision, DispatchError> {
+        self.evaluate_target(verdict, target_cgroup, None, None, now_unix_ms)
+    }
+
+    /// Evaluates a Protocol v2 verdict including live `/proc/<pid>/exe` allowlist identity verification.
+    pub fn evaluate_target(
+        &mut self,
+        verdict: &VerdictV2,
+        target_cgroup: Option<&str>,
+        target_exe_path: Option<&str>,
+        target_exe_sha256: Option<&str>,
+        now_unix_ms: u64,
+    ) -> Result<BrokerDecision, DispatchError> {
         if verdict.protocol_version.major != 2 {
             return Err(DispatchError::VersionMismatch);
         }
@@ -183,16 +218,26 @@ impl LinuxBrokerPolicy {
         if now_unix_ms > verdict.expires_at_unix_ms {
             return Err(DispatchError::Expired);
         }
+        if verdict.expires_at_unix_ms > now_unix_ms.saturating_add(MAX_EXPIRY_WINDOW_MS) {
+            return Err(DispatchError::ActionDenied);
+        }
 
         self.purge_expired_replay(now_unix_ms);
         if self.replay_cache.contains_key(&verdict.request_id) {
             return Err(DispatchError::ReplayDetected);
         }
 
-        if let Some(&last_seq) = self.instance_last_seq.get(&verdict.detector_instance_id)
-            && verdict.connection_seq <= last_seq
-        {
-            return Err(DispatchError::ReplayDetected);
+        if let Some(state) = self.instance_last_seq.get(&verdict.detector_instance_id) {
+            if verdict.connection_seq <= state.last_seq {
+                return Err(DispatchError::ReplayDetected);
+            }
+        } else if self.instance_last_seq.len() >= MAX_TRACKED_INSTANCES {
+            self.instance_last_seq.retain(|_, st| {
+                now_unix_ms.saturating_sub(st.last_seen_ms) <= MAX_INSTANCE_STALE_MS
+            });
+            if self.instance_last_seq.len() >= MAX_TRACKED_INSTANCES {
+                return Err(DispatchError::ActionDenied);
+            }
         }
 
         if verdict.policy_generation != self.active_policy_generation {
@@ -202,17 +247,25 @@ impl LinuxBrokerPolicy {
             return Err(DispatchError::ActionDenied);
         }
 
-        if verdict.requested_action.requires_process()
-            && (verdict.target_process_id == 0
+        if verdict.requested_action.requires_process() {
+            if verdict.target_process_id == 0
                 || verdict.target_start_ticks == 0
                 || is_protected_pid(
                     verdict.target_process_id,
                     self.broker_pid,
                     self.observer_pid,
                     target_cgroup,
-                ))
-        {
-            return Err(DispatchError::ActionDenied);
+                )
+            {
+                return Err(DispatchError::ActionDenied);
+            }
+
+            if let Some(ref allowlist) = self.allowlist
+                && let (Some(exe_path), Some(exe_sha)) = (target_exe_path, target_exe_sha256)
+                && allowlist.is_exempt(exe_sha, None, Some(exe_path))
+            {
+                return Err(DispatchError::ActionDenied);
+            }
         }
 
         if verdict.requested_action == VerdictV2Action::HardKill
@@ -238,12 +291,17 @@ impl LinuxBrokerPolicy {
         }
 
         // Record replay nonce & monotonic sequence only after all policy gates pass.
-        self.insert_replay(verdict.request_id, verdict.expires_at_unix_ms + 60_000);
-        if self.instance_last_seq.len() >= 256 {
-            self.instance_last_seq.clear();
-        }
-        self.instance_last_seq
-            .insert(verdict.detector_instance_id, verdict.connection_seq);
+        self.insert_replay(
+            verdict.request_id,
+            verdict.expires_at_unix_ms.saturating_add(60_000),
+        );
+        self.instance_last_seq.insert(
+            verdict.detector_instance_id,
+            InstanceSeqState {
+                last_seq: verdict.connection_seq,
+                last_seen_ms: now_unix_ms,
+            },
+        );
 
         match verdict.requested_action {
             VerdictV2Action::Alert => Ok(BrokerDecision::AlertOnly {
@@ -408,5 +466,110 @@ mod tests {
         // Suspension expires cleanly after TTL (60s -> 75_000)
         assert!(policy.take_expired_suspensions(50_000).is_empty());
         assert_eq!(policy.take_expired_suspensions(76_000).len(), 1);
+    }
+
+    #[test]
+    fn test_instance_cap_does_not_clear_and_future_expiry_overflow_rejected() {
+        let mut policy = LinuxBrokerPolicy::new(1, false, 3, [0x77; 32], false, 60);
+
+        // 1. Future expiry near u64::MAX must be denied without overflow/panic.
+        let mut future_v = sample_v2(VerdictV2Action::Alert, 0, 1);
+        future_v.expires_at_unix_ms = u64::MAX;
+        future_v.issued_at_unix_ms = u64::MAX - 10;
+        assert_eq!(
+            policy.evaluate(&future_v, None, 15_000),
+            Err(DispatchError::ActionDenied)
+        );
+
+        // 2. Filling MAX_TRACKED_INSTANCES must NOT wipe earlier instance sequence state.
+        for i in 0..MAX_TRACKED_INSTANCES {
+            let mut v = sample_v2(VerdictV2Action::Alert, 0, 10);
+            let mut id = [0u8; 16];
+            id[..2].copy_from_slice(&(i as u16).to_be_bytes());
+            v.detector_instance_id = id;
+            v.request_id = id;
+            policy
+                .evaluate(&v, None, 15_000)
+                .expect("instance slot within bound");
+        }
+
+        // 257th unknown instance denied instead of clearing the map.
+        let mut extra = sample_v2(VerdictV2Action::Alert, 0, 1);
+        extra.detector_instance_id = [0xFF; 16];
+        extra.request_id = [0xFE; 16];
+        assert_eq!(
+            policy.evaluate(&extra, None, 15_000),
+            Err(DispatchError::ActionDenied)
+        );
+
+        // Instance 0 still enforces monotonic seq > 10.
+        let mut replay_inst0 = sample_v2(VerdictV2Action::Alert, 0, 5);
+        replay_inst0.detector_instance_id = [0u8; 16];
+        replay_inst0.request_id = [0xDD; 16];
+        assert_eq!(
+            policy.evaluate(&replay_inst0, None, 15_000),
+            Err(DispatchError::ReplayDetected)
+        );
+
+        // Once earlier entries age past MAX_INSTANCE_STALE_MS, stale slots are reclaimed
+        // without wiping any fresh active instance.
+        let stale_check_now = 15_000 + MAX_INSTANCE_STALE_MS + 1;
+        // Refresh instance 0 at an intermediate time so only 1..255 go stale.
+        let mut active_inst0 = sample_v2(VerdictV2Action::Alert, 0, 11);
+        active_inst0.detector_instance_id = [0u8; 16];
+        active_inst0.request_id = [0xDC; 16];
+        active_inst0.expires_at_unix_ms = stale_check_now - 10_000 + 20_000;
+        policy
+            .evaluate(&active_inst0, None, stale_check_now - 10_000)
+            .expect("refresh instance 0");
+
+        let mut rotated = sample_v2(VerdictV2Action::Alert, 0, 1);
+        rotated.detector_instance_id = [0xEE; 16];
+        rotated.request_id = [0xED; 16];
+        rotated.expires_at_unix_ms = stale_check_now + 20_000;
+        policy
+            .evaluate(&rotated, None, stale_check_now)
+            .expect("stale instances reclaimed after TTL");
+
+        // Refreshed instance 0 was NOT cleared and still rejects seq <= 11.
+        let mut replay_refreshed = sample_v2(VerdictV2Action::Alert, 0, 11);
+        replay_refreshed.detector_instance_id = [0u8; 16];
+        replay_refreshed.request_id = [0xDB; 16];
+        replay_refreshed.expires_at_unix_ms = stale_check_now + 20_000;
+        assert_eq!(
+            policy.evaluate(&replay_refreshed, None, stale_check_now),
+            Err(DispatchError::ReplayDetected)
+        );
+    }
+
+    #[test]
+    fn test_allowlist_exemption_blocks_process_containment() {
+        let mut policy = LinuxBrokerPolicy::new(1, false, 3, [0x77; 32], false, 60);
+        let exe_hash = "ab".repeat(32);
+        policy.set_allowlist(Some(AllowlistManifest {
+            artifact_version: ArtifactVersion { major: 1, minor: 0 },
+            allowlist_id: "test".into(),
+            issued_at: "2026-01-01T00:00:00Z".into(),
+            expires_at: "2027-01-01T00:00:00Z".into(),
+            policy_generation: 1,
+            signed_payload_sha256: "00".repeat(32),
+            key_id: "k1".into(),
+            entries: vec![kavach_core::AllowlistEntry {
+                entry_id: "trusted-rustc".into(),
+                image_sha256: exe_hash.clone(),
+                authenticode: None,
+                product_name: "rustc".into(),
+                allowed_actions: vec!["suspend_and_alert".into()],
+                path_scope: vec!["/usr/bin/rustc".into()],
+                expires_at: "2027-01-01T00:00:00Z".into(),
+            }],
+            signature: String::new(),
+        }));
+
+        let v = sample_v2(VerdictV2Action::SuspendAndAlert, 4005, 1);
+        assert_eq!(
+            policy.evaluate_target(&v, None, Some("/usr/bin/rustc"), Some(&exe_hash), 15_000),
+            Err(DispatchError::ActionDenied)
+        );
     }
 }

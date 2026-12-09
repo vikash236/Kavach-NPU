@@ -1,13 +1,13 @@
 //! Authenticated AF_UNIX alert stream and per-user desktop notification client.
 //!
 //! Per ADR 010: `journald`/JSONL stdout remains the authoritative alert sink.
-//! The system observer broadcasts rate-limited alerts over a `0640` `AF_UNIX` stream
+//! The system observer broadcasts rate-limited alerts over a `0660` `AF_UNIX` stream
 //! socket so an unprivileged `systemd --user` notifier (`kavach-npu notify-agent`)
 //! can display alerts on its own session D-Bus without system-to-user impersonation.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -129,9 +129,21 @@ impl AlertBroadcaster {
         {
             return false;
         }
-        // Bound rate-limiter map size against cardinality growth.
+        // Bound rate-limiter map size by pruning expired windows first, then oldest if still full.
         if self.last_sent_ms.len() >= 256 {
-            self.last_sent_ms.clear();
+            let now_ms = record.timestamp_unix_ms;
+            let limit_ms = self.rate_limit_ms;
+            self.last_sent_ms
+                .retain(|_, ts| now_ms.saturating_sub(*ts) < limit_ms);
+            if self.last_sent_ms.len() >= 256
+                && let Some(oldest_key) = self
+                    .last_sent_ms
+                    .iter()
+                    .min_by_key(|(_, ts)| *ts)
+                    .map(|(k, _)| k.clone())
+            {
+                self.last_sent_ms.remove(&oldest_key);
+            }
         }
         self.last_sent_ms.insert(rate_key, record.timestamp_unix_ms);
 
@@ -139,7 +151,22 @@ impl AlertBroadcaster {
             return false;
         };
         if line.len() >= MAX_ALERT_LINE_BYTES {
-            line.truncate(MAX_ALERT_LINE_BYTES - 1);
+            let compact = ObserverAlertRecord {
+                timestamp_unix_ms: record.timestamp_unix_ms,
+                severity: record.severity,
+                subsystem: record.subsystem.chars().take(64).collect(),
+                title: record.title.chars().take(128).collect(),
+                summary: record.summary.chars().take(512).collect(),
+                source: record.source.clone(),
+                cursor_or_serial: record.cursor_or_serial.clone(),
+            };
+            let Ok(re_serialized) = serde_json::to_string(&compact) else {
+                return false;
+            };
+            line = re_serialized;
+            if line.len() >= MAX_ALERT_LINE_BYTES {
+                return false;
+            }
         }
         line.push('\n');
         let bytes = line.as_bytes();
@@ -205,8 +232,8 @@ impl AlertStreamClient {
     /// Reads the next bounded alert record; returns `Ok(None)` on clean EOF.
     pub fn read_next(&mut self) -> Result<Option<ObserverAlertRecord>, String> {
         let mut line = String::new();
-        let n = self
-            .reader
+        let n = (&mut self.reader)
+            .take((MAX_ALERT_LINE_BYTES + 1) as u64)
             .read_line(&mut line)
             .map_err(|e| format!("alert stream read error: {e}"))?;
         if n == 0 {
@@ -297,5 +324,29 @@ mod tests {
         rec2.timestamp_unix_ms = 30_000;
         let _ = broadcaster.publish(&rec2);
         assert_eq!(broadcaster.subscriber_count(), 0);
+    }
+
+    #[test]
+    fn test_alert_broadcaster_oversized_utf8_produces_valid_json() {
+        let sock =
+            std::env::temp_dir().join(format!("kavach-alert-utf8-{}.sock", std::process::id()));
+        let mut broadcaster =
+            AlertBroadcaster::bind(&sock, DEFAULT_ALERT_RATE_LIMIT_MS).expect("bind alert sock");
+        let mut client = AlertStreamClient::connect(&sock).expect("connect");
+        broadcaster.accept_pending();
+
+        let huge_utf8 = "🔒".repeat(3_000); // 12,000 bytes (> MAX_ALERT_LINE_BYTES)
+        let rec = ObserverAlertRecord {
+            timestamp_unix_ms: 40_000,
+            severity: AlertSeverity::Alert,
+            subsystem: "tripwire".into(),
+            title: "MassiveSummary".into(),
+            summary: huge_utf8,
+            source: Some("Fanotify".into()),
+            cursor_or_serial: None,
+        };
+        assert!(broadcaster.publish(&rec));
+        let parsed = client.read_next().expect("valid JSON").expect("some");
+        assert_eq!(parsed.summary.chars().count(), 512);
     }
 }

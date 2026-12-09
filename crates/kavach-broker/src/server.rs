@@ -1,8 +1,13 @@
 //! Authenticated `AF_UNIX` server (`SO_PEERCRED` + `LISTEN_FDS` + Protocol v2) for `kavach-broker`.
 
-use crate::nftables::{apply_nft_script, render_quarantine_element_script};
 use crate::policy::{BrokerDecision, LinuxBrokerPolicy};
-use crate::sys_containment::{containment_exec::VerifiedPidFd, read_proc_cgroup};
+use crate::sys_containment::{read_proc_cgroup, read_proc_exe};
+#[cfg(feature = "active-containment")]
+use crate::{
+    nftables::{apply_nft_script, render_quarantine_element_script},
+    sys_containment::containment_exec::VerifiedPidFd,
+};
+use kavach_core::allowlist::sha256_file_hex;
 use kavach_core::{DispatchError, VERDICT_V2_WIRE_SIZE, VerdictV2};
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
 use std::io::{Read, Write};
@@ -101,6 +106,7 @@ impl LinuxBrokerServer {
             let _ = stream.write_all(&[dispatch_err_to_code(DispatchError::AuthenticationFailed)]);
             return Err(DispatchError::AuthenticationFailed);
         }
+        policy.set_observer_pid(u32::try_from(peer.pid).ok());
 
         let mut frame = [0u8; VERDICT_V2_WIRE_SIZE];
         if stream.read_exact(&mut frame).is_err() {
@@ -117,13 +123,24 @@ impl LinuxBrokerServer {
             }
         };
 
-        let target_cgroup = if verdict.requested_action.requires_process() {
-            read_proc_cgroup(verdict.target_process_id)
-        } else {
-            None
-        };
+        let (target_cgroup, target_exe_path, target_exe_sha256) =
+            if verdict.requested_action.requires_process() {
+                let cgroup = read_proc_cgroup(verdict.target_process_id);
+                let exe = read_proc_exe(verdict.target_process_id);
+                let sha = exe.as_deref().and_then(|p| sha256_file_hex(p).ok());
+                let exe_str = exe.map(|p| p.to_string_lossy().into_owned());
+                (cgroup, exe_str, sha)
+            } else {
+                (None, None, None)
+            };
 
-        let decision = match policy.evaluate(&verdict, target_cgroup.as_deref(), now_unix_ms) {
+        let decision = match policy.evaluate_target(
+            &verdict,
+            target_cgroup.as_deref(),
+            target_exe_path.as_deref(),
+            target_exe_sha256.as_deref(),
+            now_unix_ms,
+        ) {
             Ok(d) => d,
             Err(d_err) => {
                 let _ = stream.write_all(&[dispatch_err_to_code(d_err)]);
@@ -131,11 +148,17 @@ impl LinuxBrokerServer {
             }
         };
 
+        #[cfg(feature = "active-containment")]
         if execute_mutations && let Err(exec_err) = execute_decision(&decision) {
             eprintln!(
                 "{{\"level\":\"error\",\"event\":\"broker_execution_failed\",\"error\":\"{}\"}}",
                 exec_err.replace('"', "'")
             );
+            let _ = stream.write_all(&[dispatch_err_to_code(DispatchError::ActionDenied)]);
+            return Err(DispatchError::ActionDenied);
+        }
+        #[cfg(not(feature = "active-containment"))]
+        if execute_mutations {
             let _ = stream.write_all(&[dispatch_err_to_code(DispatchError::ActionDenied)]);
             return Err(DispatchError::ActionDenied);
         }
@@ -155,6 +178,7 @@ impl Drop for LinuxBrokerServer {
     }
 }
 
+#[cfg(feature = "active-containment")]
 fn execute_decision(decision: &BrokerDecision) -> Result<(), String> {
     match decision {
         BrokerDecision::AlertOnly { .. } => Ok(()),
@@ -261,5 +285,32 @@ mod tests {
             .expect("valid alert accepted");
         assert!(matches!(decision, BrokerDecision::AlertOnly { .. }));
         assert_eq!(h2.join().expect("join"), 0);
+
+        // 3. Authenticated caller's own PID is automatically bound to observer_pid and denied targeting.
+        let srv_self = LinuxBrokerServer::bind_or_adopt(&sock, uid).expect("bind broker self");
+        let self_pid = std::process::id();
+        let mut self_v = VerdictV2 {
+            request_id: [0x99; 16],
+            connection_seq: 2,
+            requested_action: VerdictV2Action::SuspendAndAlert,
+            target_process_id: self_pid,
+            target_start_ticks: 9001,
+            ..v
+        };
+        self_v.model_bundle_sha256 = [0x77; 32];
+        let wire_self = self_v.to_wire();
+        let c_sock3 = sock.clone();
+        let h3 = std::thread::spawn(move || {
+            let mut stream = UnixStream::connect(c_sock3).expect("connect");
+            stream.write_all(&wire_self).expect("write wire");
+            let mut resp = [0u8; 1];
+            stream.read_exact(&mut resp).expect("read resp");
+            resp[0]
+        });
+        assert_eq!(
+            srv_self.accept_and_handle_once(&mut policy, 15_100, false),
+            Err(DispatchError::ActionDenied)
+        );
+        assert_eq!(h3.join().expect("join"), 6);
     }
 }

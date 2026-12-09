@@ -7,7 +7,7 @@
 
 use aya::Ebpf;
 use aya::maps::{Array, MapData, RingBuf};
-use aya::programs::TracePoint;
+use aya::programs::RawTracePoint;
 use kavach_beacon::{BeaconDetectionResult, FlowKey, PacketDirection, PacketMeta, TcnEngine};
 use kavach_events::{
     CoverageDegradedEvent, CoverageDegradedReason, EventAnomalyAlert, EventProvenance, EventSource,
@@ -313,20 +313,20 @@ impl LiveEbpfCollector {
         })?;
 
         let probes = [
-            ("handle_sched_process_exec", "sched", "sched_process_exec"),
-            ("handle_sched_process_exit", "sched", "sched_process_exit"),
-            ("handle_tcp_probe", "tcp", "tcp_probe"),
-            ("handle_inet_sock_set_state", "sock", "inet_sock_set_state"),
+            ("handle_sched_process_exec", "sched_process_exec"),
+            ("handle_sched_process_exit", "sched_process_exit"),
+            ("handle_tcp_probe", "tcp_probe"),
+            ("handle_inet_sock_set_state", "inet_sock_set_state"),
         ];
 
-        for (prog_name, category, tp_name) in probes {
+        for (prog_name, tp_name) in probes {
             let prog_ref = ebpf.program_mut(prog_name).ok_or_else(|| {
                 EbpfInitError::AttachFailed(format!("missing program {prog_name}"))
             })?;
-            let tp: &mut TracePoint = prog_ref
+            let rtp: &mut RawTracePoint = prog_ref
                 .try_into()
                 .map_err(|e| EbpfInitError::AttachFailed(format!("{prog_name}: {e}")))?;
-            tp.load().map_err(|e| {
+            rtp.load().map_err(|e| {
                 let msg = e.to_string();
                 if msg.contains("Operation not permitted") || msg.contains("EPERM") {
                     EbpfInitError::PermissionDenied(msg)
@@ -334,8 +334,8 @@ impl LiveEbpfCollector {
                     EbpfInitError::AttachFailed(format!("load {prog_name}: {msg}"))
                 }
             })?;
-            tp.attach(category, tp_name).map_err(|e| {
-                EbpfInitError::AttachFailed(format!("attach {category}/{tp_name}: {e}"))
+            rtp.attach(tp_name).map_err(|e| {
+                EbpfInitError::AttachFailed(format!("attach raw_tp/{tp_name}: {e}"))
             })?;
         }
 
