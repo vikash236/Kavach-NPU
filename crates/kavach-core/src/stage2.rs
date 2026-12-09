@@ -227,16 +227,14 @@ impl QuantizedLinear {
         Ok(())
     }
 
-    /// Evaluates one input vector using `i32` multiply-accumulate and optional ReLU requantization.
-    pub fn forward_i8(&self, input: &[i8], apply_relu: bool) -> Vec<i8> {
-        let mut out = vec![0i8; self.out_dim];
+    /// Evaluates one input vector into `out` (`out.len() >= self.out_dim`) with zero heap allocation.
+    pub fn forward_i8_into(&self, input: &[i8], out: &mut [i8], apply_relu: bool) {
         let dequant = (self.input_scale * self.weight_scale) / self.output_scale.max(1e-8);
-        for (o, (row, &b)) in self
-            .weights
-            .chunks_exact(self.in_dim)
-            .zip(self.bias_i32.iter())
-            .enumerate()
-        {
+        for (dst, (row, &b)) in out[..self.out_dim].iter_mut().zip(
+            self.weights
+                .chunks_exact(self.in_dim)
+                .zip(self.bias_i32.iter()),
+        ) {
             let mut acc: i32 = b;
             for (&w, &x) in row.iter().zip(input.iter()) {
                 acc += (w as i32) * (x as i32);
@@ -245,8 +243,14 @@ impl QuantizedLinear {
             if apply_relu {
                 scaled = scaled.max(0.0);
             }
-            out[o] = scaled.round().clamp(-127.0, 127.0) as i8;
+            *dst = scaled.round().clamp(-127.0, 127.0) as i8;
         }
+    }
+
+    /// Evaluates one input vector using `i32` multiply-accumulate and optional ReLU requantization.
+    pub fn forward_i8(&self, input: &[i8], apply_relu: bool) -> Vec<i8> {
+        let mut out = vec![0i8; self.out_dim];
+        self.forward_i8_into(input, &mut out, apply_relu);
         out
     }
 
@@ -309,29 +313,79 @@ impl QuantizedMlp {
     }
 
     pub fn quantize_input(&self, input: &[f32]) -> Vec<i8> {
+        let mut out = vec![0i8; input.len()];
+        self.quantize_input_into(input, &mut out);
+        out
+    }
+
+    /// Quantizes `input` into caller-provided `out` slice without heap allocation.
+    pub fn quantize_input_into(&self, input: &[f32], out: &mut [i8]) {
         let scale = self.input_scale().max(1e-8);
-        input
-            .iter()
-            .map(|&x| (x / scale).round().clamp(-127.0, 127.0) as i8)
-            .collect()
-    }
-
-    pub fn predict_i8(&self, input_q: &[i8]) -> f32 {
-        let mut act = input_q.to_vec();
-        let last = self.layers.len() - 1;
-        for (idx, layer) in self.layers.iter().enumerate() {
-            if idx < last {
-                act = layer.forward_i8(&act, true);
-            } else {
-                return sigmoid(layer.forward_final_logit(&act));
-            }
+        for (dst, &x) in out.iter_mut().zip(input.iter()) {
+            *dst = (x / scale).round().clamp(-127.0, 127.0) as i8;
         }
-        0.5
     }
 
+    /// Evaluates quantized `input_q` using stack scratch buffers (zero heap allocation for hidden dims <= 1024).
+    pub fn predict_i8(&self, input_q: &[i8]) -> f32 {
+        let last = match self.layers.len().checked_sub(1) {
+            Some(l) => l,
+            None => return 0.5,
+        };
+        if last == 0 {
+            return sigmoid(self.layers[0].forward_final_logit(input_q));
+        }
+        let max_hidden = self.layers[..last]
+            .iter()
+            .map(|l| l.out_dim)
+            .max()
+            .unwrap_or(0);
+        if max_hidden <= 1024 {
+            let mut buf_a = [0i8; 1024];
+            let mut buf_b = [0i8; 1024];
+            self.predict_i8_with_pingpong(input_q, &mut buf_a, &mut buf_b)
+        } else {
+            let mut buf_a = vec![0i8; max_hidden];
+            let mut buf_b = vec![0i8; max_hidden];
+            self.predict_i8_with_pingpong(input_q, &mut buf_a, &mut buf_b)
+        }
+    }
+
+    fn predict_i8_with_pingpong(&self, input_q: &[i8], buf_a: &mut [i8], buf_b: &mut [i8]) -> f32 {
+        let last = self.layers.len() - 1;
+        let first = &self.layers[0];
+        first.forward_i8_into(input_q, buf_a, true);
+        let mut cur_in_a = true;
+        let mut cur_len = first.out_dim;
+
+        for layer in &self.layers[1..last] {
+            if cur_in_a {
+                layer.forward_i8_into(&buf_a[..cur_len], buf_b, true);
+            } else {
+                layer.forward_i8_into(&buf_b[..cur_len], buf_a, true);
+            }
+            cur_in_a = !cur_in_a;
+            cur_len = layer.out_dim;
+        }
+
+        let active = if cur_in_a {
+            &buf_a[..cur_len]
+        } else {
+            &buf_b[..cur_len]
+        };
+        sigmoid(self.layers[last].forward_final_logit(active))
+    }
+
+    /// Evaluates normalized `f32` features with stack input quantization (zero allocation when `input.len() <= 1024`).
     pub fn predict_prob(&self, input: &[f32]) -> f32 {
-        let q = self.quantize_input(input);
-        self.predict_i8(&q)
+        if input.len() <= 1024 {
+            let mut q_buf = [0i8; 1024];
+            self.quantize_input_into(input, &mut q_buf[..input.len()]);
+            self.predict_i8(&q_buf[..input.len()])
+        } else {
+            let q = self.quantize_input(input);
+            self.predict_i8(&q)
+        }
     }
 }
 
@@ -626,5 +680,23 @@ mod tests {
         assert!(third.escalated);
         assert!(!third.budget_exhausted);
         assert!(third.score.is_some());
+    }
+
+    #[test]
+    fn test_zero_alloc_pingpong_matches_forward_i8() {
+        let l1 = minimal_linear(16, 8, 3);
+        let l2 = minimal_linear(8, 4, -2);
+        let l3 = minimal_linear(4, 1, 5);
+        let mlp = QuantizedMlp {
+            dims: vec![16, 8, 4, 1],
+            layers: vec![l1.clone(), l2.clone(), l3.clone()],
+        };
+        let input_f32: Vec<f32> = (0..16).map(|i| (i as f32) / 16.0).collect();
+        let q = mlp.quantize_input(&input_f32);
+        let h1 = l1.forward_i8(&q, true);
+        let h2 = l2.forward_i8(&h1, true);
+        let expected = sigmoid(l3.forward_final_logit(&h2));
+        assert_eq!(mlp.predict_i8(&q), expected);
+        assert_eq!(mlp.predict_prob(&input_f32), expected);
     }
 }
