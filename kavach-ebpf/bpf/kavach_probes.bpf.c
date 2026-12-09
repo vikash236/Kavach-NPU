@@ -28,7 +28,7 @@ static long (*bpf_probe_read_kernel_str)(void *dst, __u32 size, const void *unsa
 #define CORE_READ_INTO(dst, src, field) \
     bpf_probe_read_kernel((dst), sizeof(*(dst)), __builtin_preserve_access_index(&(src)->field))
 
-// Fixed 96-byte wire event matching crates/kavach-sensors/src/linux_ebpf.rs.
+// Fixed 320-byte wire event matching crates/kavach-sensors/src/linux_ebpf.rs.
 struct kavach_bpf_event {
     __u64 timestamp_ns;
     __u32 pid;
@@ -43,12 +43,12 @@ struct kavach_bpf_event {
     __u8 new_state;
     __u8 src_ip[16];
     __u8 dst_ip[16];
-    char comm_or_path[32];
+    char comm_or_path[256];
 };
 
 struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
-    __uint(max_entries, 256 * 1024);
+    __uint(max_entries, 512 * 1024);
 } EVENTS SEC(".maps");
 
 struct {
@@ -113,9 +113,11 @@ int handle_sched_process_exec(struct bpf_raw_tracepoint_args *ctx) {
     if (bprm) {
         CORE_READ_INTO(&filename, bprm, filename);
     }
+    long n = 0;
     if (filename) {
-        bpf_probe_read_kernel_str(ev->comm_or_path, sizeof(ev->comm_or_path), filename);
-    } else {
+        n = bpf_probe_read_kernel_str(ev->comm_or_path, sizeof(ev->comm_or_path), filename);
+    }
+    if (n <= 0) {
         bpf_get_current_comm(ev->comm_or_path, sizeof(ev->comm_or_path));
     }
     bpf_ringbuf_submit(ev, 0);

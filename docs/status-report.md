@@ -89,7 +89,7 @@ This document provides a strictly verifiable, technical account of the current i
 
 #### 3. Linux Kernel eBPF Telemetry & Physical XDNA 1 Verification
 - **Current State:** CO-RE `aya` `raw_tp` eBPF probes (`kavach-ebpf/bpf/kavach_probes.bpf.c`, built via `cargo xtask build-ebpf`) and isolated `fanotify`/`journald` collectors (`kavach-sensors`) are implemented and verified alongside least-privilege `systemd` units and `kavach-broker` containment (`docs/adr/011-ebpf-telemetry-boundary.md`, `docs/adr/012-linux-broker-containment.md`).
-- **Known Limitation (`comm_or_path` 31-Byte Cap):** `handle_sched_process_exec` reads `bprm->filename` (up to 31 bytes in the fixed 96-byte ring event, falling back to `comm`). Long executable paths (e.g., nested `/.cache/` subdirectories beyond 31 bytes) truncate until a dedicated variable-length or longer path buffer is added in a follow-up.
+- **Exec Path Wire Contract (`320`-byte frame):** Per ADR 011 Amendment 1, `struct kavach_bpf_event` expands `comm_or_path` from 32 bytes to 256 bytes (`320`-byte fixed ring event, `512 KiB` ringbuf), preserving full nested paths (such as long `/home/<user>/.cache/...` prefixes up to 255 bytes) with zero `unsafe` parsing.
 - **Benchmarking & Hardware Dispatch:** Physical XDNA 1 (`aie2`) execution via XRT 2.25.37 is verified (`tools/npu-xrt-smoke`, `docs/benchmarks/linux-xdna1-crossover.md`), while `NativeCpuBaseline` remains active until future multi-layer quantized models exceed the ~125 µs XRT dispatch floor.
 
 ---

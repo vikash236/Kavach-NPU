@@ -1,6 +1,6 @@
 //! Linux CO-RE eBPF telemetry adapter using `aya` (zero `unsafe` in workspace Rust).
 //!
-//! Per ADR 011: consumes fixed 96-byte records from stable kernel tracepoints
+//! Per ADR 011: consumes fixed 320-byte records from stable kernel tracepoints
 //! (`sched_process_exec`, `sched_process_exit`, `tcp_probe`, `inet_sock_set_state`)
 //! via `aya::maps::RingBuf`, feeding `TcnEngine` (Head 2) and `EventSubscriber` (Head 3).
 //! Privilege-isolated as `kavach-npu ebpf-collector` (`CAP_BPF` + `CAP_PERFMON` + `MEMLOCK`).
@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Fixed wire size of `struct kavach_bpf_event` in `kavach-ebpf/bpf/kavach_probes.bpf.c`.
-pub const EBPF_EVENT_WIRE_SIZE: usize = 96;
+pub const EBPF_EVENT_WIRE_SIZE: usize = 320;
 
 /// Default path to the CO-RE eBPF object compiled by `cargo xtask build-ebpf`.
 pub const DEFAULT_EBPF_OBJECT_PATH: &str = "kavach-ebpf/target/kavach_probes.bpf.o";
@@ -56,7 +56,7 @@ impl EbpfEventKind {
     }
 }
 
-/// Decoded user-space representation of a 96-byte kernel eBPF ring-buffer event.
+/// Decoded user-space representation of a 320-byte kernel eBPF ring-buffer event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EbpfTelemetryEvent {
     pub timestamp_ns: u64,
@@ -111,7 +111,7 @@ fn parse_ip(family: u16, raw: &[u8]) -> IpAddr {
     }
 }
 
-/// Decodes a fixed 96-byte ring-buffer frame using safe slice reads (zero `unsafe`).
+/// Decodes a fixed 320-byte ring-buffer frame using safe slice reads (zero `unsafe`).
 pub fn decode_ebpf_event(buf: &[u8]) -> Result<EbpfTelemetryEvent, String> {
     if buf.len() != EBPF_EVENT_WIRE_SIZE {
         return Err(format!(
@@ -134,7 +134,7 @@ pub fn decode_ebpf_event(buf: &[u8]) -> Result<EbpfTelemetryEvent, String> {
     let src_ip = parse_ip(family, &buf[32..48]);
     let dst_ip = parse_ip(family, &buf[48..64]);
 
-    let raw_comm = &buf[64..96];
+    let raw_comm = &buf[64..EBPF_EVENT_WIRE_SIZE];
     let nul_pos = raw_comm
         .iter()
         .position(|&b| b == 0)
@@ -556,9 +556,41 @@ mod tests {
         buf[32..32 + src_ip.len().min(16)].copy_from_slice(&src_ip[..src_ip.len().min(16)]);
         buf[48..48 + dst_ip.len().min(16)].copy_from_slice(&dst_ip[..dst_ip.len().min(16)]);
         let bytes = comm_or_path.as_bytes();
-        let len = bytes.len().min(32);
+        let len = bytes.len().min(EBPF_EVENT_WIRE_SIZE - 64);
         buf[64..64 + len].copy_from_slice(&bytes[..len]);
         buf
+    }
+
+    #[test]
+    fn test_long_exec_path_beyond_31_bytes_triggers_suspicious_detection() {
+        let beacon = Arc::new(Mutex::new(TcnEngine::new()));
+        let events = Arc::new(Mutex::new(EventSubscriber::new()));
+        let processor = EbpfTelemetryProcessor::new(beacon, events);
+
+        let long_path = "/home/developer_workstation_long_user/.cache/pip/staging/dropper_v2";
+        assert!(long_path.len() > 60);
+        let frame = encode_raw_frame(
+            9_000_000_000,
+            4242,
+            1000,
+            1,
+            AF_INET,
+            0,
+            0,
+            0,
+            &[0; 4],
+            &[0; 4],
+            long_path,
+        );
+        let decoded = decode_ebpf_event(&frame).expect("decode long exec frame");
+        assert_eq!(decoded.comm_or_path, long_path);
+        assert!(is_suspicious_exec_path(&decoded.comm_or_path));
+
+        let out = processor.process_event(&decoded, 9_000);
+        assert!(
+            out.exec_alert.is_some(),
+            "long nested /.cache/ exec path must not be truncated before Head 3 detection"
+        );
     }
 
     #[test]
