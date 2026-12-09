@@ -1,13 +1,13 @@
 //! Locked held-out evaluation, Stage-1 vs. Stage-2 quality comparison, and CPU vs. XRT latency benchmarking.
 
 use crate::dataset::{
-    ByteSample, DataSplit, DatasetManifestV1, TemporalSample, build_head2a_dataset,
-    build_head2b_dataset,
+    ByteSample, DataSplit, DatasetManifestV1, SampleProvenance, TemporalSample,
+    build_head2a_dataset, build_head2b_dataset,
 };
-use crate::features::{extract_head2a_features, flatten_head2b_features};
+use crate::features::flatten_head2b_features;
 use crate::model::{F32Mlp, QuantizedMlp};
 use crate::trainer::{TrainConfig, calibrate_threshold, train_and_quantize};
-use kavach_tripwire::entropy::{ENTROPY_RANSOMWARE_THRESHOLD, shannon_entropy};
+use kavach_tripwire::entropy::ENTROPY_RANSOMWARE_THRESHOLD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::hint::black_box;
@@ -44,6 +44,8 @@ pub struct CpuLatencyRow {
 pub struct EvaluationReportV1 {
     pub schema_version: String,
     pub dataset_manifest: DatasetManifestV1,
+    pub head2b_host_benign_count: usize,
+    pub head2b_synthetic_count: usize,
     pub head2a_threshold: f32,
     pub head2a_fp32_vs_int8_max_diff: f32,
     pub head2a_stage1_shannon_test: ClassifierMetrics,
@@ -184,7 +186,7 @@ fn prepare_head2a_xy(
     let mut ys = Vec::new();
     let mut refs = Vec::new();
     for s in samples.iter().filter(|s| s.split == split) {
-        xs.push(extract_head2a_features(&s.bytes).to_vec());
+        xs.push(s.head2a_features().to_vec());
         ys.push(if s.is_malicious { 1.0 } else { 0.0 });
         refs.push(s);
     }
@@ -221,7 +223,11 @@ pub fn run_stage2_evaluation(run_heavy_probe: bool) -> Result<EvaluationReportV1
         0x2A00_0001,
         &h2a_tr_x,
         &h2a_tr_y,
-        TrainConfig::default(),
+        TrainConfig {
+            epochs: 220,
+            learning_rate: 0.10,
+            weight_decay: 5e-4,
+        },
     )?;
     let h2a_val_scores: Vec<(f32, bool)> = h2a_val_x
         .iter()
@@ -236,7 +242,7 @@ pub fn run_stage2_evaluation(run_heavy_probe: bool) -> Result<EvaluationReportV1
         .map(|s| {
             // Stage-1 raw scalar entropy threshold (detects full-block ciphertext but misses sparse stripes
             // or flags compressed benign archives near ~7.95).
-            let h = shannon_entropy(&s.bytes);
+            let h = s.raw_shannon_entropy;
             (
                 h >= ENTROPY_RANSOMWARE_THRESHOLD,
                 s.is_malicious,
@@ -326,9 +332,17 @@ pub fn run_stage2_evaluation(run_heavy_probe: bool) -> Result<EvaluationReportV1
         "Stage-2 standard INT8 models run far below the ~124 us XRT dispatch floor on Zen 4 CPU; retain Pure-Rust CPU baseline per ADR-013 §4 (Step A NPU kernel compile NOT warranted yet).".to_string()
     };
 
+    let head2b_host_benign_count = h2b_samples
+        .iter()
+        .filter(|s| s.provenance == SampleProvenance::HostBenignWorkload)
+        .count();
+    let head2b_synthetic_count = h2b_samples.len().saturating_sub(head2b_host_benign_count);
+
     let mut report = EvaluationReportV1 {
         schema_version: "kavach-eval-v1".to_string(),
         dataset_manifest,
+        head2b_host_benign_count,
+        head2b_synthetic_count,
         head2a_threshold: h2a_thresh,
         head2a_fp32_vs_int8_max_diff: h2a_diff,
         head2a_stage1_shannon_test: score_metrics(&h2a_stage1_preds),

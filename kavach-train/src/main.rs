@@ -1,7 +1,36 @@
+use kavach_train::capture::write_captured_telemetry;
 use kavach_train::eval::run_stage2_evaluation;
+use std::path::PathBuf;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("capture-traces") {
+        let out_path = args
+            .windows(2)
+            .find(|w| w[0] == "--out")
+            .map(|w| PathBuf::from(&w[1]))
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("datasets/host-telemetry-v1.json")
+            });
+        match write_captured_telemetry(&out_path) {
+            Ok(art) => {
+                println!(
+                    "Captured anonymized Linux telemetry -> {} (journald_windows={}, tcp_loopback_windows={}, head2a_host_windows={}, sha256={})",
+                    out_path.display(),
+                    art.source_summary.journald_windows,
+                    art.source_summary.tcp_loopback_windows,
+                    art.source_summary.head2a_host_windows,
+                    &art.payload_sha256[..16]
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!("capture-traces error: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     let json_mode = args.iter().any(|a| a == "--json");
     let heavy_probe = args.iter().any(|a| a == "--heavy");
 
@@ -20,11 +49,15 @@ fn main() {
 
             println!("=== Kavach-NPU Stage-2 Pure-Rust Calibration & Crossover Report ===");
             println!(
-                "  Dataset:   {} (train={}, val={}, test={}, sha256={})",
+                "  Dataset:   {} (train={}, val={}, test={}, host_benign={}, synth_benign={}, synth_attack={}, head2b_host={}, sha256={})",
                 report.dataset_manifest.dataset_id,
                 report.dataset_manifest.train_count,
                 report.dataset_manifest.validation_count,
                 report.dataset_manifest.test_count,
+                report.dataset_manifest.host_benign_count,
+                report.dataset_manifest.synthetic_benign_count,
+                report.dataset_manifest.synthetic_attack_count,
+                report.head2b_host_benign_count,
                 &report.dataset_manifest.manifest_sha256[..16]
             );
             println!(

@@ -1,5 +1,6 @@
 //! Pure-Rust Stage-2 training, static INT8 quantization, and ADR-001/ADR-013 evaluation pipeline.
 
+pub mod capture;
 pub mod dataset;
 pub mod eval;
 pub mod features;

@@ -1,11 +1,14 @@
 //! ADR 001 & ADR 013 dataset contracts, host-split validation, and local benign/synthetic corpus loaders.
 
+use crate::capture::CapturedHostTelemetryV1;
+use crate::features::{HEAD2A_FEATURE_DIM, extract_head2a_features};
+use kavach_tripwire::entropy::shannon_entropy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Block size in bytes consumed by Head 2A (matches Tripwire 4 KiB pages).
 pub const HEAD2A_BLOCK_BYTES: usize = 4096;
@@ -45,6 +48,38 @@ pub struct ByteSample {
     pub is_malicious: bool,
     pub is_benign_high_entropy: bool,
     pub bytes: Vec<u8>,
+    pub raw_shannon_entropy: f64,
+    pub precomputed_features: Option<[f32; HEAD2A_FEATURE_DIM]>,
+}
+
+impl ByteSample {
+    pub fn from_bytes(
+        sample_id: String,
+        source_group: String,
+        split: DataSplit,
+        provenance: SampleProvenance,
+        is_malicious: bool,
+        is_benign_high_entropy: bool,
+        bytes: Vec<u8>,
+    ) -> Self {
+        let raw_shannon_entropy = shannon_entropy(&bytes);
+        Self {
+            sample_id,
+            source_group,
+            split,
+            provenance,
+            is_malicious,
+            is_benign_high_entropy,
+            bytes,
+            raw_shannon_entropy,
+            precomputed_features: None,
+        }
+    }
+
+    pub fn head2a_features(&self) -> [f32; HEAD2A_FEATURE_DIM] {
+        self.precomputed_features
+            .unwrap_or_else(|| extract_head2a_features(&self.bytes))
+    }
 }
 
 /// Single labeled `[64, 16]` behavioral window sample for Head 2B calibration and evaluation.
@@ -67,10 +102,23 @@ pub struct DatasetManifestV1 {
     pub train_count: usize,
     pub validation_count: usize,
     pub test_count: usize,
+    pub host_benign_count: usize,
+    pub synthetic_benign_count: usize,
+    pub synthetic_attack_count: usize,
     pub benign_source_groups: Vec<String>,
     pub attack_source_groups: Vec<String>,
     pub contains_synthetic_attacks: bool,
     pub manifest_sha256: String,
+}
+
+fn default_captured_telemetry_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("datasets/host-telemetry-v1.json")
+}
+
+fn load_captured_telemetry_if_present() -> Option<CapturedHostTelemetryV1> {
+    let path = default_captured_telemetry_path();
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<CapturedHostTelemetryV1>(&raw).ok()
 }
 
 /// Validates that no `source_group` appears in more than one split (prevents train/test leakage).
@@ -225,26 +273,47 @@ pub fn build_head2a_dataset() -> Result<(Vec<ByteSample>, DatasetManifestV1), St
                         .take(HEAD2A_BLOCK_BYTES)
                         .collect()
                 };
-                samples.push(ByteSample {
-                    sample_id: format!("{group}-fallback-{k}"),
-                    source_group: (*group).to_string(),
-                    split: *split,
-                    provenance: SampleProvenance::ControlledSyntheticBenign,
-                    is_malicious: false,
-                    is_benign_high_entropy: *high_ent,
+                samples.push(ByteSample::from_bytes(
+                    format!("{group}-fallback-{k}"),
+                    (*group).to_string(),
+                    *split,
+                    SampleProvenance::ControlledSyntheticBenign,
+                    false,
+                    *high_ent,
                     bytes,
-                });
+                ));
             }
         } else {
             for (k, bytes) in windows.into_iter().enumerate() {
+                samples.push(ByteSample::from_bytes(
+                    format!("{group}-{k}"),
+                    (*group).to_string(),
+                    *split,
+                    SampleProvenance::HostBenignWorkload,
+                    false,
+                    *high_ent,
+                    bytes,
+                ));
+            }
+        }
+    }
+
+    // Ingest captured host Linux telemetry descriptors if `datasets/host-telemetry-v1.json` exists.
+    if let Some(captured) = load_captured_telemetry_if_present() {
+        for s in captured.head2a_samples {
+            if s.features.len() == HEAD2A_FEATURE_DIM {
+                let mut arr = [0.0f32; HEAD2A_FEATURE_DIM];
+                arr.copy_from_slice(&s.features);
                 samples.push(ByteSample {
-                    sample_id: format!("{group}-{k}"),
-                    source_group: (*group).to_string(),
-                    split: *split,
+                    sample_id: s.sample_id,
+                    source_group: s.source_group,
+                    split: s.split,
                     provenance: SampleProvenance::HostBenignWorkload,
                     is_malicious: false,
-                    is_benign_high_entropy: *high_ent,
-                    bytes,
+                    is_benign_high_entropy: s.is_benign_high_entropy,
+                    bytes: Vec::new(),
+                    raw_shannon_entropy: s.raw_shannon_entropy,
+                    precomputed_features: Some(arr),
                 });
             }
         }
@@ -256,17 +325,15 @@ pub fn build_head2a_dataset() -> Result<(Vec<ByteSample>, DatasetManifestV1), St
         let split = split_order(grp_idx);
         let group = format!("synth:benign-archive-{grp_idx}");
         for k in 0..6 {
-            samples.push(ByteSample {
-                sample_id: format!("{group}-{k}"),
-                source_group: group.clone(),
+            samples.push(ByteSample::from_bytes(
+                format!("{group}-{k}"),
+                group.clone(),
                 split,
-                provenance: SampleProvenance::ControlledSyntheticBenign,
-                is_malicious: false,
-                is_benign_high_entropy: true,
-                bytes: make_pseudo_compressed_archive(
-                    0xBEEF_0000 + (grp_idx as u64) * 100 + k as u64,
-                ),
-            });
+                SampleProvenance::ControlledSyntheticBenign,
+                false,
+                true,
+                make_pseudo_compressed_archive(0xBEEF_0000 + (grp_idx as u64) * 100 + k as u64),
+            ));
         }
     }
 
@@ -275,18 +342,18 @@ pub fn build_head2a_dataset() -> Result<(Vec<ByteSample>, DatasetManifestV1), St
         let split = split_order(grp_idx);
         let group = format!("synth:ransom-uniform-{grp_idx}");
         for k in 0..6 {
-            samples.push(ByteSample {
-                sample_id: format!("{group}-{k}"),
-                source_group: group.clone(),
+            samples.push(ByteSample::from_bytes(
+                format!("{group}-{k}"),
+                group.clone(),
                 split,
-                provenance: SampleProvenance::ControlledSyntheticAttack,
-                is_malicious: true,
-                is_benign_high_entropy: false,
-                bytes: deterministic_prng_bytes(
+                SampleProvenance::ControlledSyntheticAttack,
+                true,
+                false,
+                deterministic_prng_bytes(
                     0xCAFE_0000 + (grp_idx as u64) * 100 + k as u64,
                     HEAD2A_BLOCK_BYTES,
                 ),
-            });
+            ));
         }
     }
     for grp_idx in 0..6 {
@@ -294,18 +361,15 @@ pub fn build_head2a_dataset() -> Result<(Vec<ByteSample>, DatasetManifestV1), St
         let group = format!("synth:ransom-sparse-{grp_idx}");
         for k in 0..6 {
             let fill = if k % 2 == 0 { 0x00 } else { b'A' };
-            samples.push(ByteSample {
-                sample_id: format!("{group}-{k}"),
-                source_group: group.clone(),
+            samples.push(ByteSample::from_bytes(
+                format!("{group}-{k}"),
+                group.clone(),
                 split,
-                provenance: SampleProvenance::ControlledSyntheticAttack,
-                is_malicious: true,
-                is_benign_high_entropy: false,
-                bytes: make_sparse_ransom_block(
-                    0xDEAD_0000 + (grp_idx as u64) * 100 + k as u64,
-                    fill,
-                ),
-            });
+                SampleProvenance::ControlledSyntheticAttack,
+                true,
+                false,
+                make_sparse_ransom_block(0xDEAD_0000 + (grp_idx as u64) * 100 + k as u64, fill),
+            ));
         }
     }
 
@@ -362,6 +426,23 @@ pub fn build_head2b_dataset() -> Result<Vec<TemporalSample>, String> {
             });
         }
     }
+    // Ingest captured host Linux temporal windows (journald + TCP loopback bursts) if present.
+    if let Some(captured) = load_captured_telemetry_if_present() {
+        for s in captured.head2b_samples {
+            if s.steps.len() == HEAD2B_SEQ_STEPS {
+                let mut steps = [[0.0f32; HEAD2B_STEP_FEATURES]; HEAD2B_SEQ_STEPS];
+                steps.copy_from_slice(&s.steps);
+                samples.push(TemporalSample {
+                    sample_id: s.sample_id,
+                    source_group: s.source_group,
+                    split: s.split,
+                    provenance: SampleProvenance::HostBenignWorkload,
+                    is_malicious: false,
+                    steps,
+                });
+            }
+        }
+    }
     validate_no_source_leakage(samples.iter().map(|s| (s.source_group.as_str(), s.split)))?;
     Ok(samples)
 }
@@ -370,6 +451,9 @@ fn summarize_head2a_manifest(samples: &[ByteSample]) -> Result<DatasetManifestV1
     let mut train_count = 0usize;
     let mut validation_count = 0usize;
     let mut test_count = 0usize;
+    let mut host_benign_count = 0usize;
+    let mut synthetic_benign_count = 0usize;
+    let mut synthetic_attack_count = 0usize;
     let mut benign_groups = HashSet::new();
     let mut attack_groups = HashSet::new();
 
@@ -378,6 +462,11 @@ fn summarize_head2a_manifest(samples: &[ByteSample]) -> Result<DatasetManifestV1
             DataSplit::Train => train_count += 1,
             DataSplit::Validation => validation_count += 1,
             DataSplit::Test => test_count += 1,
+        }
+        match s.provenance {
+            SampleProvenance::HostBenignWorkload => host_benign_count += 1,
+            SampleProvenance::ControlledSyntheticBenign => synthetic_benign_count += 1,
+            SampleProvenance::ControlledSyntheticAttack => synthetic_attack_count += 1,
         }
         if s.is_malicious {
             attack_groups.insert(s.source_group.clone());
@@ -401,6 +490,9 @@ fn summarize_head2a_manifest(samples: &[ByteSample]) -> Result<DatasetManifestV1
         train_count,
         validation_count,
         test_count,
+        host_benign_count,
+        synthetic_benign_count,
+        synthetic_attack_count,
         benign_source_groups: benign_vec,
         attack_source_groups: attack_vec,
         contains_synthetic_attacks: true,
