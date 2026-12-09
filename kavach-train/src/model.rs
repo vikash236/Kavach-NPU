@@ -1,12 +1,7 @@
-//! Pure-Rust FP32 and symmetric INT8 quantized multi-layer neural models (zero `unsafe`).
+//! Pure-Rust FP32 training wrapper exporting canonical `kavach_core::stage2::QuantizedMlp`.
 
+pub use kavach_core::stage2::{QuantizedLinear, QuantizedMlp, sigmoid};
 use serde::{Deserialize, Serialize};
-
-/// Scalar sigmoid activation clamped cleanly into `[0.0, 1.0]`.
-pub fn sigmoid(x: f32) -> f32 {
-    let clamped = x.clamp(-20.0, 20.0);
-    1.0 / (1.0 + (-clamped).exp())
-}
 
 /// Floating-point linear layer used during Stage-2 CPU training and baseline parity checks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,56 +52,6 @@ impl F32Linear {
             out[o] = if apply_relu { acc.max(0.0) } else { acc };
         }
         out
-    }
-}
-
-/// Symmetric INT8 quantized linear layer (`i8` weights, `i8` activations, `i32` accumulators).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct QuantizedLinear {
-    pub in_dim: usize,
-    pub out_dim: usize,
-    pub weights: Vec<i8>,
-    pub bias_i32: Vec<i32>,
-    pub input_scale: f32,
-    pub weight_scale: f32,
-    pub output_scale: f32,
-}
-
-impl QuantizedLinear {
-    pub fn mac_count(&self) -> usize {
-        self.in_dim * self.out_dim
-    }
-
-    /// Evaluates one input vector using `i32` multiply-accumulate and optional ReLU requantization.
-    pub fn forward_i8(&self, input: &[i8], apply_relu: bool) -> Vec<i8> {
-        let mut out = vec![0i8; self.out_dim];
-        let dequant = (self.input_scale * self.weight_scale) / self.output_scale.max(1e-8);
-        for (o, (row, &b)) in self
-            .weights
-            .chunks_exact(self.in_dim)
-            .zip(self.bias_i32.iter())
-            .enumerate()
-        {
-            let mut acc: i32 = b;
-            for (&w, &x) in row.iter().zip(input.iter()) {
-                acc += (w as i32) * (x as i32);
-            }
-            let mut scaled = (acc as f32) * dequant;
-            if apply_relu {
-                scaled = scaled.max(0.0);
-            }
-            out[o] = scaled.round().clamp(-127.0, 127.0) as i8;
-        }
-        out
-    }
-
-    /// Evaluates one scalar logit directly in f32 from the final `i32` accumulator.
-    pub fn forward_final_logit(&self, input: &[i8]) -> f32 {
-        let mut acc: i32 = self.bias_i32.first().copied().unwrap_or(0);
-        for (&w, &x) in self.weights.iter().zip(input.iter()) {
-            acc += (w as i32) * (x as i32);
-        }
-        (acc as f32) * (self.input_scale * self.weight_scale)
     }
 }
 
@@ -217,56 +162,6 @@ impl F32Mlp {
             dims: self.dims.clone(),
             layers: q_layers,
         }
-    }
-}
-
-/// Static symmetric INT8 quantized Stage-2 classifier executable on CPU with zero `unsafe`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct QuantizedMlp {
-    pub dims: Vec<usize>,
-    pub layers: Vec<QuantizedLinear>,
-}
-
-impl QuantizedMlp {
-    pub fn total_macs(&self) -> usize {
-        self.layers.iter().map(QuantizedLinear::mac_count).sum()
-    }
-
-    pub fn input_dim(&self) -> usize {
-        self.dims.first().copied().unwrap_or(0)
-    }
-
-    pub fn input_scale(&self) -> f32 {
-        self.layers
-            .first()
-            .map(|l| l.input_scale)
-            .unwrap_or(1.0 / 127.0)
-    }
-
-    pub fn quantize_input(&self, input: &[f32]) -> Vec<i8> {
-        let scale = self.input_scale().max(1e-8);
-        input
-            .iter()
-            .map(|&x| (x / scale).round().clamp(-127.0, 127.0) as i8)
-            .collect()
-    }
-
-    pub fn predict_i8(&self, input_q: &[i8]) -> f32 {
-        let mut act = input_q.to_vec();
-        let last = self.layers.len() - 1;
-        for (idx, layer) in self.layers.iter().enumerate() {
-            if idx < last {
-                act = layer.forward_i8(&act, true);
-            } else {
-                return sigmoid(layer.forward_final_logit(&act));
-            }
-        }
-        0.5
-    }
-
-    pub fn predict_prob(&self, input: &[f32]) -> f32 {
-        let q = self.quantize_input(input);
-        self.predict_i8(&q)
     }
 }
 

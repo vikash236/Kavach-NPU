@@ -1,9 +1,51 @@
 use kavach_train::capture::write_captured_telemetry;
-use kavach_train::eval::run_stage2_evaluation;
+use kavach_train::eval::{export_calibrated_weights_bundle, run_stage2_evaluation};
 use std::path::PathBuf;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("export-weights") {
+        let out_path = args
+            .windows(2)
+            .find(|w| w[0] == "--out")
+            .map(|w| PathBuf::from(&w[1]))
+            .unwrap_or_else(|| PathBuf::from("kavach_stage2_int8.json"));
+        match export_calibrated_weights_bundle() {
+            Ok(bundle) => {
+                if let Some(parent) = out_path.parent()
+                    && !parent.as_os_str().is_empty()
+                    && let Err(e) = std::fs::create_dir_all(parent)
+                {
+                    eprintln!("create parent dir failed: {e}");
+                    std::process::exit(1);
+                }
+                match serde_json::to_string_pretty(&bundle) {
+                    Ok(json) => {
+                        if let Err(e) = std::fs::write(&out_path, json) {
+                            eprintln!("write weights failed: {e}");
+                            std::process::exit(1);
+                        }
+                        println!(
+                            "Exported calibrated Stage-2 INT8 weights -> {} (head2a_thresh={:.2}, head2b_thresh={:.2}, eval_sha256={})",
+                            out_path.display(),
+                            bundle.head2a.threshold,
+                            bundle.head2b.threshold,
+                            &bundle.evaluation_report_sha256[..16]
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        eprintln!("serialize weights failed: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("export-weights error: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if args.get(1).map(String::as_str) == Some("capture-traces") {
         let out_path = args
             .windows(2)

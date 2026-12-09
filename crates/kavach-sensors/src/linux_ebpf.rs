@@ -9,11 +9,15 @@ use aya::Ebpf;
 use aya::maps::{Array, MapData, RingBuf};
 use aya::programs::RawTracePoint;
 use kavach_beacon::{BeaconDetectionResult, FlowKey, PacketDirection, PacketMeta, TcnEngine};
+use kavach_core::{
+    HEAD2B_SEQ_STEPS, HEAD2B_STEP_FEATURES, Stage2FlowEvaluation, Stage2RuntimeVerifier,
+};
 use kavach_events::{
     CoverageDegradedEvent, CoverageDegradedReason, EventAnomalyAlert, EventProvenance, EventSource,
     EventSubscriber, LinuxSecurityEventRecord, SecurityEventKind,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::PermissionsExt;
@@ -167,22 +171,139 @@ pub fn is_suspicious_exec_path(path: &str) -> bool {
         || path.contains("/.cache/")
 }
 
-/// Outcome of feeding a decoded eBPF event into Beacon & Event engines.
+/// Outcome of feeding a decoded eBPF event into Beacon, Event, and optional Stage-2 Head 2B engines.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EbpfProcessOutcome {
     pub flow_alert: Option<BeaconDetectionResult>,
+    pub stage2_flow: Option<Stage2FlowEvaluation>,
     pub exec_alert: Option<EventAnomalyAlert>,
 }
 
-/// Bridges decoded eBPF telemetry into `TcnEngine` (Head 2) and `EventSubscriber` (Head 3).
+const MAX_TRACKED_STAGE2_FLOWS: usize = 256;
+
+struct Stage2FlowHistory {
+    last_ts_ns: u64,
+    recent_dt: [f32; 4],
+    steps: VecDeque<[f32; HEAD2B_STEP_FEATURES]>,
+    total_seen: u64,
+}
+
+impl Stage2FlowHistory {
+    fn push_packet(&mut self, ev: &EbpfTelemetryEvent) {
+        let dt_s = if self.last_ts_ns == 0 {
+            0.05
+        } else {
+            ((ev.timestamp_ns.saturating_sub(self.last_ts_ns)) as f64 / 1_000_000_000.0) as f32
+        };
+        self.last_ts_ns = ev.timestamp_ns;
+        let idx = (self.total_seen as usize) % 4;
+        self.recent_dt[idx] = dt_s.clamp(0.0001, 5.0);
+        let mean = self.recent_dt.iter().sum::<f32>() / 4.0;
+        let var = self
+            .recent_dt
+            .iter()
+            .map(|x| (x - mean) * (x - mean))
+            .sum::<f32>()
+            / 4.0;
+        let cv = (var.sqrt() / mean.max(1e-4)).clamp(0.0, 1.0);
+
+        let mut row = [0.0f32; HEAD2B_STEP_FEATURES];
+        row[0] = (dt_s / 2.0).clamp(0.0, 1.0);
+        row[1] = cv;
+        row[2] = if ev.is_inbound { 0.85 } else { 0.15 };
+        row[3] = if ev.is_inbound { 0.15 } else { 0.85 };
+        row[4] = (ev.payload_bytes as f32 / 1500.0).clamp(0.0, 1.0);
+        row[5] = if ev.dport == 443 || ev.dport == 8443 {
+            0.8
+        } else {
+            0.1
+        };
+
+        if self.steps.len() >= HEAD2B_SEQ_STEPS {
+            self.steps.pop_front();
+        }
+        self.steps.push_back(row);
+        self.total_seen = self.total_seen.saturating_add(1);
+    }
+
+    fn as_window(&self) -> Option<[[f32; HEAD2B_STEP_FEATURES]; HEAD2B_SEQ_STEPS]> {
+        if self.steps.len() < HEAD2B_SEQ_STEPS {
+            return None;
+        }
+        let mut out = [[0.0f32; HEAD2B_STEP_FEATURES]; HEAD2B_SEQ_STEPS];
+        for (dst, &src) in out.iter_mut().zip(self.steps.iter()) {
+            *dst = src;
+        }
+        Some(out)
+    }
+}
+
+struct Stage2FlowTracker {
+    order: VecDeque<FlowKey>,
+    flows: HashMap<FlowKey, Stage2FlowHistory>,
+}
+
+impl Stage2FlowTracker {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::new(),
+            flows: HashMap::new(),
+        }
+    }
+
+    fn record_and_window(
+        &mut self,
+        key: FlowKey,
+        ev: &EbpfTelemetryEvent,
+    ) -> Option<[[f32; HEAD2B_STEP_FEATURES]; HEAD2B_SEQ_STEPS]> {
+        if !self.flows.contains_key(&key) {
+            if self.flows.len() >= MAX_TRACKED_STAGE2_FLOWS
+                && let Some(evict) = self.order.pop_front()
+            {
+                self.flows.remove(&evict);
+            }
+            self.order.push_back(key.clone());
+            self.flows.insert(
+                key.clone(),
+                Stage2FlowHistory {
+                    last_ts_ns: 0,
+                    recent_dt: [0.05; 4],
+                    steps: VecDeque::with_capacity(HEAD2B_SEQ_STEPS),
+                    total_seen: 0,
+                },
+            );
+        }
+        let entry = self.flows.get_mut(&key)?;
+        entry.push_packet(ev);
+        if entry.total_seen >= HEAD2B_SEQ_STEPS as u64 && (entry.total_seen % 16) == 0 {
+            entry.as_window()
+        } else {
+            None
+        }
+    }
+}
+
+/// Bridges decoded eBPF telemetry into `TcnEngine` (Head 2), optional Stage-2 Head 2B, and `EventSubscriber` (Head 3).
 pub struct EbpfTelemetryProcessor {
     beacon: Arc<Mutex<TcnEngine>>,
     events: Arc<Mutex<EventSubscriber>>,
+    stage2: Option<Arc<Stage2RuntimeVerifier>>,
+    stage2_flows: Mutex<Stage2FlowTracker>,
 }
 
 impl EbpfTelemetryProcessor {
     pub fn new(beacon: Arc<Mutex<TcnEngine>>, events: Arc<Mutex<EventSubscriber>>) -> Self {
-        Self { beacon, events }
+        Self {
+            beacon,
+            events,
+            stage2: None,
+            stage2_flows: Mutex::new(Stage2FlowTracker::new()),
+        }
+    }
+
+    pub fn with_stage2_verifier(mut self, verifier: Option<Arc<Stage2RuntimeVerifier>>) -> Self {
+        self.stage2 = verifier;
+        self
     }
 
     pub fn beacon(&self) -> &Arc<Mutex<TcnEngine>> {
@@ -195,6 +316,7 @@ impl EbpfTelemetryProcessor {
                 if ev.family != AF_INET && ev.family != AF_INET6 {
                     return EbpfProcessOutcome {
                         flow_alert: None,
+                        stage2_flow: None,
                         exec_alert: None,
                     };
                 }
@@ -218,9 +340,19 @@ impl EbpfTelemetryProcessor {
                     .beacon
                     .lock()
                     .ok()
-                    .and_then(|mut b| b.ingest_packet(flow_key, meta));
+                    .and_then(|mut b| b.ingest_packet(flow_key.clone(), meta));
+                let stage2_flow = if let Some(ref verifier) = self.stage2 {
+                    self.stage2_flows
+                        .lock()
+                        .ok()
+                        .and_then(|mut tracker| tracker.record_and_window(flow_key, ev))
+                        .map(|window| verifier.evaluate_flow_window(&window, now_unix_ms))
+                } else {
+                    None
+                };
                 EbpfProcessOutcome {
                     flow_alert,
+                    stage2_flow,
                     exec_alert: None,
                 }
             }
@@ -248,11 +380,13 @@ impl EbpfTelemetryProcessor {
                 };
                 EbpfProcessOutcome {
                     flow_alert: None,
+                    stage2_flow: None,
                     exec_alert,
                 }
             }
             EbpfEventKind::ProcessExit | EbpfEventKind::SockState => EbpfProcessOutcome {
                 flow_alert: None,
+                stage2_flow: None,
                 exec_alert: None,
             },
         }
@@ -718,5 +852,109 @@ mod tests {
 
         let msgs = server.drain_messages(10);
         assert_eq!(msgs, vec![msg]);
+    }
+
+    #[test]
+    fn test_ebpf_processor_stage2_flow_escalation() {
+        use kavach_core::stage2::{
+            CalibratedStage2Head, HEAD2A_FEATURE_DIM, HEAD2B_FEATURE_DIM, QuantizedLinear,
+            QuantizedMlp, STAGE2_WEIGHTS_SCHEMA_V1, Stage2WeightsBundleV1,
+        };
+
+        let mut h2b_w1 = vec![0i8; HEAD2B_FEATURE_DIM * 2];
+        for t in 0..HEAD2B_SEQ_STEPS {
+            h2b_w1[t * HEAD2B_STEP_FEATURES + 5] = 10;
+            h2b_w1[HEAD2B_FEATURE_DIM + t * HEAD2B_STEP_FEATURES + 5] = 10;
+        }
+        let bundle = Stage2WeightsBundleV1 {
+            schema_version: STAGE2_WEIGHTS_SCHEMA_V1.to_string(),
+            head2a: CalibratedStage2Head {
+                model: QuantizedMlp {
+                    dims: vec![HEAD2A_FEATURE_DIM, 2, 1],
+                    layers: vec![
+                        QuantizedLinear {
+                            in_dim: HEAD2A_FEATURE_DIM,
+                            out_dim: 2,
+                            weights: vec![1; HEAD2A_FEATURE_DIM * 2],
+                            bias_i32: vec![0, 0],
+                            input_scale: 1.0 / 127.0,
+                            weight_scale: 0.01,
+                            output_scale: 1.0 / 127.0,
+                        },
+                        QuantizedLinear {
+                            in_dim: 2,
+                            out_dim: 1,
+                            weights: vec![1, 1],
+                            bias_i32: vec![0],
+                            input_scale: 1.0 / 127.0,
+                            weight_scale: 0.01,
+                            output_scale: 1.0 / 127.0,
+                        },
+                    ],
+                },
+                threshold: 0.5,
+            },
+            head2b: CalibratedStage2Head {
+                model: QuantizedMlp {
+                    dims: vec![HEAD2B_FEATURE_DIM, 2, 1],
+                    layers: vec![
+                        QuantizedLinear {
+                            in_dim: HEAD2B_FEATURE_DIM,
+                            out_dim: 2,
+                            weights: h2b_w1,
+                            bias_i32: vec![0, 0],
+                            input_scale: 1.0 / 127.0,
+                            weight_scale: 0.05,
+                            output_scale: 1.0 / 127.0,
+                        },
+                        QuantizedLinear {
+                            in_dim: 2,
+                            out_dim: 1,
+                            weights: vec![40, 40],
+                            bias_i32: vec![0],
+                            input_scale: 1.0 / 127.0,
+                            weight_scale: 0.05,
+                            output_scale: 1.0 / 127.0,
+                        },
+                    ],
+                },
+                threshold: 0.65,
+            },
+            dataset_manifest_sha256: "a".repeat(64),
+            evaluation_report_sha256: "b".repeat(64),
+        };
+        let verifier = Arc::new(Stage2RuntimeVerifier::new(bundle).expect("verifier"));
+        let processor = EbpfTelemetryProcessor::new(
+            Arc::new(Mutex::new(TcnEngine::new())),
+            Arc::new(Mutex::new(EventSubscriber::new())),
+        )
+        .with_stage2_verifier(Some(verifier));
+
+        let mut evaluated = false;
+        for i in 1..=64u64 {
+            let frame = encode_raw_frame(
+                i * 500_000_000,
+                777,
+                1000,
+                3,
+                AF_INET,
+                40000,
+                8443,
+                128,
+                &[10, 0, 0, 9],
+                &[203, 0, 113, 99],
+                "implant",
+            );
+            let ev = decode_ebpf_event(&frame).expect("decode");
+            let out = processor.process_event(&ev, i * 500);
+            if let Some(s2) = out.stage2_flow {
+                assert!(s2.detected_malicious);
+                evaluated = true;
+            }
+        }
+        assert!(
+            evaluated,
+            "64th packet must trigger Stage-2 Head 2B evaluation"
+        );
     }
 }

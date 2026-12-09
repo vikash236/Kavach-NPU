@@ -9,7 +9,9 @@
 //! filesystems, and cross-mount renames are outside `fanotify` coverage.
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
-use kavach_core::{EnforcementAction, is_linux_watch_path};
+use kavach_core::{
+    EnforcementAction, Stage2FileEvaluation, Stage2RuntimeVerifier, is_linux_watch_path,
+};
 use kavach_events::{CoverageDegradedEvent, CoverageDegradedReason};
 use kavach_tripwire::EntropyEngine;
 use kavach_tripwire::sliding_window::ProcessBurstEvaluation;
@@ -277,13 +279,15 @@ pub struct TripwireSampleOutcome {
     pub path: String,
     pub pid: u32,
     pub burst: Option<ProcessBurstEvaluation>,
+    pub stage2: Option<Stage2FileEvaluation>,
     pub suppressed_by: Option<WorkloadSuppressionRule>,
 }
 
-/// Pure-Rust Tripwire evaluator pairing `EntropyEngine` with identity-aware suppression.
+/// Pure-Rust Tripwire evaluator pairing `EntropyEngine` with identity-aware suppression and Stage-2 Head 2A escalation.
 pub struct FanotifyTripwireEvaluator {
     engine: EntropyEngine,
     suppression: WorkloadSuppressionPolicy,
+    stage2: Option<Arc<Stage2RuntimeVerifier>>,
 }
 
 impl FanotifyTripwireEvaluator {
@@ -291,7 +295,13 @@ impl FanotifyTripwireEvaluator {
         Self {
             engine: EntropyEngine::new(),
             suppression,
+            stage2: None,
         }
+    }
+
+    pub fn with_stage2_verifier(mut self, verifier: Option<Arc<Stage2RuntimeVerifier>>) -> Self {
+        self.stage2 = verifier;
+        self
     }
 
     pub fn engine(&self) -> &EntropyEngine {
@@ -314,6 +324,7 @@ impl FanotifyTripwireEvaluator {
                 path: job.path,
                 pid: job.pid,
                 burst: None,
+                stage2: None,
                 suppressed_by: Some(rule),
             };
         }
@@ -325,6 +336,11 @@ impl FanotifyTripwireEvaluator {
             job.is_rename,
             job.timestamp_unix_ms,
         );
+
+        let stage2 = self.stage2.as_ref().map(|verifier| {
+            let window = &job.payload[..job.payload.len().min(4096)];
+            verifier.evaluate_file_write(window, job.timestamp_unix_ms)
+        });
 
         // ADR 010 Observer invariant: never propose host suspension when active-containment is absent.
         if !cfg!(feature = "active-containment")
@@ -339,6 +355,7 @@ impl FanotifyTripwireEvaluator {
             path: job.path,
             pid: job.pid,
             burst,
+            stage2,
             suppressed_by: None,
         }
     }
@@ -354,10 +371,19 @@ pub struct TripwireWorkerPool {
 
 impl TripwireWorkerPool {
     pub fn spawn(suppression: WorkloadSuppressionPolicy) -> Self {
+        Self::spawn_with_stage2(suppression, None)
+    }
+
+    pub fn spawn_with_stage2(
+        suppression: WorkloadSuppressionPolicy,
+        stage2: Option<Arc<Stage2RuntimeVerifier>>,
+    ) -> Self {
         let (job_tx, job_rx) = bounded::<FanotifySampleJob>(MAX_FANOTIFY_QUEUE_DEPTH);
         let (out_tx, out_rx) = bounded::<TripwireSampleOutcome>(MAX_FANOTIFY_QUEUE_DEPTH);
         let dropped_jobs = Arc::new(AtomicU64::new(0));
-        let evaluator = Arc::new(Mutex::new(FanotifyTripwireEvaluator::new(suppression)));
+        let evaluator = Arc::new(Mutex::new(
+            FanotifyTripwireEvaluator::new(suppression).with_stage2_verifier(stage2),
+        ));
         let eval_ref = Arc::clone(&evaluator);
         let dropped_ref = Arc::clone(&dropped_jobs);
 
@@ -915,5 +941,110 @@ mod tests {
 
         let msgs = server.drain_messages(10);
         assert_eq!(msgs, vec![msg]);
+    }
+
+    #[test]
+    fn test_fanotify_stage2_catches_sparse_encryption_missed_by_stage1() {
+        use kavach_core::stage2::{
+            CalibratedStage2Head, HEAD2A_FEATURE_DIM, HEAD2B_FEATURE_DIM, QuantizedLinear,
+            QuantizedMlp, STAGE2_WEIGHTS_SCHEMA_V1, Stage2WeightsBundleV1,
+        };
+
+        // Construct a verifier whose Head 2A responds strongly to local sub-block entropy spread (feat[229]).
+        let mut w1 = vec![0i8; HEAD2A_FEATURE_DIM * 2];
+        w1[229] = 60;
+        w1[HEAD2A_FEATURE_DIM + 229] = 60;
+        let bundle = Stage2WeightsBundleV1 {
+            schema_version: STAGE2_WEIGHTS_SCHEMA_V1.to_string(),
+            head2a: CalibratedStage2Head {
+                model: QuantizedMlp {
+                    dims: vec![HEAD2A_FEATURE_DIM, 2, 1],
+                    layers: vec![
+                        QuantizedLinear {
+                            in_dim: HEAD2A_FEATURE_DIM,
+                            out_dim: 2,
+                            weights: w1,
+                            bias_i32: vec![0, 0],
+                            input_scale: 1.0 / 127.0,
+                            weight_scale: 0.05,
+                            output_scale: 1.0 / 127.0,
+                        },
+                        QuantizedLinear {
+                            in_dim: 2,
+                            out_dim: 1,
+                            weights: vec![40, 40],
+                            bias_i32: vec![0],
+                            input_scale: 1.0 / 127.0,
+                            weight_scale: 0.05,
+                            output_scale: 1.0 / 127.0,
+                        },
+                    ],
+                },
+                threshold: 0.65,
+            },
+            head2b: CalibratedStage2Head {
+                model: QuantizedMlp {
+                    dims: vec![HEAD2B_FEATURE_DIM, 2, 1],
+                    layers: vec![
+                        QuantizedLinear {
+                            in_dim: HEAD2B_FEATURE_DIM,
+                            out_dim: 2,
+                            weights: vec![1; HEAD2B_FEATURE_DIM * 2],
+                            bias_i32: vec![0, 0],
+                            input_scale: 1.0 / 127.0,
+                            weight_scale: 0.01,
+                            output_scale: 1.0 / 127.0,
+                        },
+                        QuantizedLinear {
+                            in_dim: 2,
+                            out_dim: 1,
+                            weights: vec![1, 1],
+                            bias_i32: vec![0],
+                            input_scale: 1.0 / 127.0,
+                            weight_scale: 0.01,
+                            output_scale: 1.0 / 127.0,
+                        },
+                    ],
+                },
+                threshold: 0.5,
+            },
+            dataset_manifest_sha256: "a".repeat(64),
+            evaluation_report_sha256: "b".repeat(64),
+        };
+        let verifier = Arc::new(Stage2RuntimeVerifier::new(bundle).expect("verifier"));
+        let mut evaluator = FanotifyTripwireEvaluator::new(WorkloadSuppressionPolicy::default())
+            .with_stage2_verifier(Some(verifier));
+
+        // 1 KiB uniform-looking stripe inside 4 KiB zeroed file: global Shannon ~4.5 (missed by 7.95 threshold).
+        let mut sparse = vec![0u8; 4096];
+        for (i, slot) in sparse[..1024].iter_mut().enumerate() {
+            *slot = ((i.wrapping_mul(173) ^ (i >> 3)) & 0xFF) as u8;
+        }
+        let outcome = evaluator.evaluate_job(FanotifySampleJob {
+            pid: 5150,
+            start_ticks: Some(10),
+            file_id: FileIdentityKey {
+                dev: 1,
+                ino: 42,
+                mtime_sec: 1,
+                mtime_nsec: 0,
+                size: 4096,
+            },
+            path: "/home/user/doc_sparse.bin".into(),
+            is_rename: false,
+            payload: sparse,
+            timestamp_unix_ms: 5_000,
+            cgroup: None,
+            exe_sha256: None,
+        });
+        let burst = outcome.burst.expect("stage1 returns evaluation summary");
+        assert!(
+            !burst.entropy_summary.is_anomalous && burst.entropy_summary.max_entropy < 7.95,
+            "single 4 KiB sparse stripe must fall below Stage-1 scalar 7.95 entropy threshold (got {:?})",
+            burst.entropy_summary
+        );
+        let s2 = outcome.stage2.expect("stage2 evaluated");
+        assert!(s2.escalated);
+        assert!(s2.detected_malicious);
     }
 }

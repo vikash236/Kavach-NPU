@@ -17,6 +17,7 @@ pub mod keys;
 pub mod manifest;
 pub mod npu;
 pub mod npu_backend;
+pub mod stage2;
 pub mod tensor;
 pub mod wire;
 pub mod wire_v2;
@@ -29,10 +30,16 @@ pub use config::{
 };
 pub use keys::{PINNED_REFERENCE_PUBLIC_KEY, pinned_reference_verifying_key};
 pub use manifest::{
-    DegradedReason, ModelManifest, OnnxMetadata, TensorContract, decode_base64, encode_base64,
+    DegradedReason, ModelManifest, OnnxMetadata, Stage2WeightsRef, TensorContract, decode_base64,
+    encode_base64,
 };
 pub use npu::{NpuError, NpuSession, NpuState};
 pub use npu_backend::{ExecutionProviderBackend, NpuEngine, NpuHardwareInfo, resolve_npu_paths};
+pub use stage2::{
+    CalibratedStage2Head, HEAD2A_FEATURE_DIM, HEAD2B_FEATURE_DIM, HEAD2B_SEQ_STEPS,
+    HEAD2B_STEP_FEATURES, QuantizedLinear, QuantizedMlp, STAGE2_WEIGHTS_SCHEMA_V1,
+    Stage2FileEvaluation, Stage2FlowEvaluation, Stage2RuntimeVerifier, Stage2WeightsBundleV1,
+};
 pub use tensor::{
     AuditInputTensor, IoInputTensor, NetInputTensor, QuantizationParams, dequantize_i8_to_f32,
     quantize_f32_to_i8,

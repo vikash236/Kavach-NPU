@@ -924,13 +924,18 @@ pub fn run_live_sentinel_daemon_ext(config: &KavachConfig, continuous: bool, max
             None
         }
     };
-    let tripwire_pool = TripwireWorkerPool::spawn(WorkloadSuppressionPolicy::default());
-
     let npu_session = NpuSession::from_config(config, &kavach_core::PINNED_REFERENCE_PUBLIC_KEY);
+    let stage2_verifier = npu_session.stage2_verifier();
+    let tripwire_pool = TripwireWorkerPool::spawn_with_stage2(
+        WorkloadSuppressionPolicy::default(),
+        stage2_verifier.clone(),
+    );
+
     let beacon_engine = Arc::new(Mutex::new(TcnEngine::new()));
     let event_subscriber = Arc::new(Mutex::new(EventSubscriber::new()));
     let ebpf_processor =
-        EbpfTelemetryProcessor::new(beacon_engine.clone(), event_subscriber.clone());
+        EbpfTelemetryProcessor::new(beacon_engine.clone(), event_subscriber.clone())
+            .with_stage2_verifier(stage2_verifier.clone());
     let cursor_path = default_journal_cursor_path();
     let initial_cursor = if continuous {
         JournalCursorState::load_from_file(&cursor_path)
@@ -952,7 +957,8 @@ pub fn run_live_sentinel_daemon_ext(config: &KavachConfig, continuous: bool, max
     };
 
     println!(
-        "{{\"level\":\"info\",\"event\":\"observer_started\",\"mode\":\"observer_only\",\"inference\":\"CPU_BASELINE\",\"journal_active\":{},\"alert_socket_active\":{},\"fanotify_ingest_active\":{},\"ebpf_ingest_active\":{}}}",
+        "{{\"level\":\"info\",\"event\":\"observer_started\",\"mode\":\"observer_only\",\"inference\":\"CPU_BASELINE\",\"stage2_active\":{},\"journal_active\":{},\"alert_socket_active\":{},\"fanotify_ingest_active\":{},\"ebpf_ingest_active\":{}}}",
+        stage2_verifier.is_some(),
         journal_stream.is_some(),
         alert_broadcaster.is_some(),
         collector_server.is_some(),
@@ -1017,6 +1023,27 @@ pub fn run_live_sentinel_daemon_ext(config: &KavachConfig, continuous: bool, max
         let mut tripwire_sampled = false;
         for outcome in tripwire_pool.drain_outcomes(64) {
             tripwire_sampled = true;
+            if let Some(ref s2) = outcome.stage2
+                && s2.detected_malicious
+            {
+                let score = s2.score.unwrap_or(0.0);
+                println!(
+                    "{{\"level\":\"alert\",\"event\":\"stage2_sparse_encryption\",\"pid\":{},\"score\":{:.4},\"threshold\":{:.2},\"mode\":\"observer_only\"}}",
+                    outcome.pid, score, s2.threshold
+                );
+                publish_observer_alert(
+                    &mut alert_broadcaster,
+                    AlertSeverity::Alert,
+                    "tripwire-stage2",
+                    "Stage2SparseEncryptionDetected",
+                    format!(
+                        "PID {} Stage-2 Head 2A score={score:.4} >= {:.2} (observer_only)",
+                        outcome.pid, s2.threshold
+                    ),
+                    Some("Fanotify".into()),
+                    None,
+                );
+            }
             if let Some(burst) = outcome.burst {
                 println!(
                     "{{\"level\":\"alert\",\"event\":\"tripwire_burst\",\"pid\":{},\"distinct_files\":{},\"max_entropy\":{:.4},\"mode\":\"observer_only\"}}",
@@ -1169,6 +1196,27 @@ pub fn run_live_sentinel_daemon_ext(config: &KavachConfig, continuous: bool, max
                                 format!(
                                     "Periodic flow CV={:.3}, interval={:.1}ms",
                                     flow.coefficient_of_variation, flow.mean_delta_ms
+                                ),
+                                Some("Ebpf".into()),
+                                None,
+                            );
+                        }
+                        if let Some(ref s2) = out.stage2_flow
+                            && s2.detected_malicious
+                        {
+                            let score = s2.score.unwrap_or(0.0);
+                            println!(
+                                "{{\"level\":\"alert\",\"event\":\"stage2_temporal_beacon\",\"pid\":{},\"score\":{:.4},\"threshold\":{:.2},\"mode\":\"observer_only\"}}",
+                                ev.pid, score, s2.threshold
+                            );
+                            publish_observer_alert(
+                                &mut alert_broadcaster,
+                                AlertSeverity::Alert,
+                                "beacon-stage2",
+                                "Stage2TemporalBeaconDetected",
+                                format!(
+                                    "PID {} Stage-2 Head 2B score={score:.4} >= {:.2} (observer_only)",
+                                    ev.pid, s2.threshold
                                 ),
                                 Some("Ebpf".into()),
                                 None,

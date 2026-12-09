@@ -1,7 +1,9 @@
 //! AMD XDNA NPU multi-head inference session manager, hardware probe integration, and degraded observer mode per ADR 004 and model-manifest-v1.md.
 
 use crate::manifest::{DegradedReason, ModelManifest};
+use crate::stage2::Stage2RuntimeVerifier;
 use crate::tensor::{AuditInputTensor, IoInputTensor, NetInputTensor};
+use std::sync::Arc;
 
 /// Errors encountered during NPU session initialization or inference.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +45,7 @@ pub enum NpuState {
 pub struct NpuSession {
     state: NpuState,
     engine: std::sync::Arc<crate::npu_backend::NpuEngine>,
+    stage2: Option<Arc<Stage2RuntimeVerifier>>,
 }
 
 impl Clone for NpuSession {
@@ -50,6 +53,7 @@ impl Clone for NpuSession {
         Self {
             state: self.state.clone(),
             engine: std::sync::Arc::clone(&self.engine),
+            stage2: self.stage2.clone(),
         }
     }
 }
@@ -62,6 +66,21 @@ impl NpuSession {
                 manifest: Box::new(manifest),
             },
             engine: std::sync::Arc::new(crate::npu_backend::NpuEngine::new()),
+            stage2: None,
+        }
+    }
+
+    /// Constructs an active session with both verified ONNX manifest and signed Stage-2 CPU verifier.
+    pub fn new_active_with_stage2(
+        manifest: ModelManifest,
+        stage2: Option<Stage2RuntimeVerifier>,
+    ) -> Self {
+        Self {
+            state: NpuState::Active {
+                manifest: Box::new(manifest),
+            },
+            engine: std::sync::Arc::new(crate::npu_backend::NpuEngine::new()),
+            stage2: stage2.map(Arc::new),
         }
     }
 
@@ -78,6 +97,7 @@ impl NpuSession {
                 expected_key_id: expected_key_id.to_string(),
             },
             engine: std::sync::Arc::new(crate::npu_backend::NpuEngine::new()),
+            stage2: None,
         }
     }
 
@@ -98,18 +118,36 @@ impl NpuSession {
             }
         };
 
-        match crate::manifest::verify_bundle_dir(
+        match crate::manifest::verify_bundle_dir_with_stage2(
             &config.model.bundle_directory,
             &verifying_key,
             config.model.minimum_rollback_generation,
         ) {
-            Ok(manifest) => Self::new_active(manifest),
+            Ok((manifest, maybe_stage2)) => {
+                if let Some(bundle) = maybe_stage2 {
+                    match Stage2RuntimeVerifier::new(bundle) {
+                        Ok(v) => Self::new_active_with_stage2(manifest, Some(v)),
+                        Err(e) => Self::new_degraded(
+                            DegradedReason::Stage2WeightsInvalid(e),
+                            config.model.minimum_rollback_generation,
+                            "reference-model-2026-b",
+                        ),
+                    }
+                } else {
+                    Self::new_active(manifest)
+                }
+            }
             Err(reason) => Self::new_degraded(
                 reason,
                 config.model.minimum_rollback_generation,
                 "reference-model-2026-b",
             ),
         }
+    }
+
+    /// Returns the verified Stage-2 CPU verifier if present in the active signed bundle.
+    pub fn stage2_verifier(&self) -> Option<Arc<Stage2RuntimeVerifier>> {
+        self.stage2.clone()
     }
 
     /// Returns the active operational state.
@@ -182,6 +220,10 @@ impl NpuSession {
                     DegradedReason::RuntimeIncompatible(_) => "runtime_incompatible",
                     DegradedReason::RollbackRejected { .. } => "rollback_rejected",
                     DegradedReason::KeyRevoked(_) => "key_revoked",
+                    DegradedReason::Stage2WeightsHashMismatch { .. } => {
+                        "stage2_weights_hash_mismatch"
+                    }
+                    DegradedReason::Stage2WeightsInvalid(_) => "stage2_weights_invalid",
                 };
 
                 format!(
@@ -243,6 +285,7 @@ mod tests {
                 opset: 21,
                 quantization: "int8_qdq".into(),
             },
+            stage2_weights: None,
             tensors: vec![],
             compatibility: crate::manifest::CompatibilityMatrix {
                 detector: crate::manifest::SemverRange {

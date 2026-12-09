@@ -7,6 +7,7 @@ use crate::dataset::{
 use crate::features::flatten_head2b_features;
 use crate::model::{F32Mlp, QuantizedMlp};
 use crate::trainer::{TrainConfig, calibrate_threshold, train_and_quantize};
+use kavach_core::stage2::{CalibratedStage2Head, STAGE2_WEIGHTS_SCHEMA_V1, Stage2WeightsBundleV1};
 use kavach_tripwire::entropy::ENTROPY_RANSOMWARE_THRESHOLD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -208,8 +209,10 @@ fn prepare_head2b_xy(
     (xs, ys, refs)
 }
 
-/// Runs end-to-end ADR-013 Step B calibration, held-out evaluation, and CPU vs. XRT crossover gating.
-pub fn run_stage2_evaluation(run_heavy_probe: bool) -> Result<EvaluationReportV1, String> {
+/// Runs end-to-end ADR-013/014 calibration, held-out evaluation, and builds exportable Stage-2 weights.
+pub fn build_stage2_artifacts(
+    run_heavy_probe: bool,
+) -> Result<(EvaluationReportV1, Stage2WeightsBundleV1), String> {
     let (h2a_samples, dataset_manifest) = build_head2a_dataset()?;
     let h2b_samples = build_head2b_dataset()?;
 
@@ -340,7 +343,7 @@ pub fn run_stage2_evaluation(run_heavy_probe: bool) -> Result<EvaluationReportV1
 
     let mut report = EvaluationReportV1 {
         schema_version: "kavach-eval-v1".to_string(),
-        dataset_manifest,
+        dataset_manifest: dataset_manifest.clone(),
         head2b_host_benign_count,
         head2b_synthetic_count,
         head2a_threshold: h2a_thresh,
@@ -359,8 +362,35 @@ pub fn run_stage2_evaluation(run_heavy_probe: bool) -> Result<EvaluationReportV1
 
     let raw = serde_json::to_vec_pretty(&report)
         .map_err(|e| format!("failed serializing eval report: {e}"))?;
-    report.canonical_report_sha256 = hex::encode(Sha256::digest(raw));
-    Ok(report)
+    let report_sha = hex::encode(Sha256::digest(raw));
+    report.canonical_report_sha256 = report_sha.clone();
+
+    let bundle = Stage2WeightsBundleV1 {
+        schema_version: STAGE2_WEIGHTS_SCHEMA_V1.to_string(),
+        head2a: CalibratedStage2Head {
+            model: h2a_i8,
+            threshold: h2a_thresh,
+        },
+        head2b: CalibratedStage2Head {
+            model: h2b_i8,
+            threshold: h2b_thresh,
+        },
+        dataset_manifest_sha256: dataset_manifest.manifest_sha256,
+        evaluation_report_sha256: report_sha,
+    };
+    bundle.validate()?;
+
+    Ok((report, bundle))
+}
+
+/// Runs ADR-013 Step B evaluation returning the signed evaluation report.
+pub fn run_stage2_evaluation(run_heavy_probe: bool) -> Result<EvaluationReportV1, String> {
+    build_stage2_artifacts(run_heavy_probe).map(|(report, _)| report)
+}
+
+/// Trains, quantizes, calibrates, and returns a validated `Stage2WeightsBundleV1` for runtime bundles.
+pub fn export_calibrated_weights_bundle() -> Result<Stage2WeightsBundleV1, String> {
+    build_stage2_artifacts(false).map(|(_, bundle)| bundle)
 }
 
 #[cfg(test)]

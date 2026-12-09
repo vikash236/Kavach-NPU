@@ -40,7 +40,7 @@ Until now, `QuantizedMlp` weights existed only transiently inside `kavach-train`
 ### 2.3 Bounded Stage-1 -> Stage-2 Sensor Escalation Cascade
 1. **`FanotifyTripwireEvaluator` (`crates/kavach-sensors/src/linux_fanotify.rs`):**
    - Runs Stage-1 `EntropyEngine::ingest_operation(...)` first.
-   - Escalates qualifying non-suppressed file writes (`payload.len() >= 512` and Shannon entropy `>= 3.8`, covering sparse-stripe ransomware below Stage 1's `7.95` cutoff as well as high-entropy verification) to `Head 2A` (`~3.77 µs`) when an optional verified `Stage2Verifier` is attached.
+   - Escalates qualifying non-suppressed file writes (`payload.len() >= 512` and Shannon entropy `>= 2.5`, covering even 25%-sparse ransomware stripes below Stage 1's `7.95` cutoff as well as high-entropy verification) to `Head 2A` (`~3.77 µs`) when an optional verified `Stage2Verifier` is attached.
    - Enforces a deterministic per-window Stage-2 budget (`STAGE2_MAX_EVALS_PER_WINDOW`, e.g., 128 evaluations per 1s tick) so burst floods degrade safely (`stage2_budget_exhausted: true`) rather than blocking `fanotify` ring consumption.
 2. **`EbpfTelemetryProcessor` (`crates/kavach-sensors/src/linux_ebpf.rs`):**
    - Tracks bounded active `(pid, dport, dst_ip)` flow windows (capped at `256` tracked flows, FIFO/LRU evicting oldest inactive entries, `64` steps × `16` features matching `HEAD2B_SEQ_STEPS`).

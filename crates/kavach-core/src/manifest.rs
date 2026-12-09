@@ -1,6 +1,7 @@
 //! Model bundle manifest verification and degraded observer handling per ADR 004, ADR 006, and model-manifest-v1.md.
 
 use crate::ArtifactVersion;
+use crate::stage2::Stage2WeightsBundleV1;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -23,6 +24,10 @@ pub enum DegradedReason {
     RollbackRejected { minimum: u64, actual: u64 },
     /// Signing key has been marked revoked in the active keyring.
     KeyRevoked(String),
+    /// SHA-256 of the Stage-2 INT8 weight artifact did not match the signed manifest digest.
+    Stage2WeightsHashMismatch { expected: String, actual: String },
+    /// Stage-2 INT8 weight artifact failed schema, shape, threshold, or path checks.
+    Stage2WeightsInvalid(String),
 }
 
 impl std::fmt::Display for DegradedReason {
@@ -45,11 +50,24 @@ impl std::fmt::Display for DegradedReason {
                 )
             }
             Self::KeyRevoked(key_id) => write!(f, "key_revoked: {key_id}"),
+            Self::Stage2WeightsHashMismatch { expected, actual } => write!(
+                f,
+                "stage2_weights_hash_mismatch: expected {expected}, actual {actual}"
+            ),
+            Self::Stage2WeightsInvalid(msg) => write!(f, "stage2_weights_invalid: {msg}"),
         }
     }
 }
 
 impl std::error::Error for DegradedReason {}
+
+/// Metadata for optional Pure-Rust Stage-2 INT8 weight bundle verified under ADR 014.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stage2WeightsRef {
+    pub file: String,
+    pub sha256: String,
+    pub schema_version: String,
+}
 
 /// Model bundle manifest conforming to `model-manifest-v1.md`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +78,8 @@ pub struct ModelManifest {
     pub created_at: String,
     pub key_id: String,
     pub onnx: OnnxMetadata,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage2_weights: Option<Stage2WeightsRef>,
     pub tensors: Vec<TensorContract>,
     pub compatibility: CompatibilityMatrix,
     pub evaluation_report_sha256: String,
@@ -222,12 +242,63 @@ pub fn verify_manifest_and_onnx(
     Ok(manifest)
 }
 
-/// Verifies a complete on-disk bundle directory containing `manifest.json`, `manifest.sig`, and the ONNX file.
-pub fn verify_bundle_dir(
+fn validate_safe_relative_filename(name: &str) -> Result<(), DegradedReason> {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.contains('\0')
+    {
+        return Err(DegradedReason::ManifestSchemaInvalid(format!(
+            "unsafe bundle filename reference '{name}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Verifies Stage-2 INT8 weights bytes against a signed manifest reference.
+pub fn verify_stage2_weights_bytes(
+    manifest: &ModelManifest,
+    weights_ref: &Stage2WeightsRef,
+    weights_bytes: &[u8],
+) -> Result<Stage2WeightsBundleV1, DegradedReason> {
+    let actual_hex = hex::encode(Sha256::digest(weights_bytes));
+    let expected_hex = weights_ref.sha256.to_ascii_lowercase();
+    if actual_hex != expected_hex {
+        return Err(DegradedReason::Stage2WeightsHashMismatch {
+            expected: expected_hex,
+            actual: actual_hex,
+        });
+    }
+
+    let bundle: Stage2WeightsBundleV1 = serde_json::from_slice(weights_bytes)
+        .map_err(|e| DegradedReason::Stage2WeightsInvalid(format!("parse json: {e}")))?;
+    if bundle.schema_version != weights_ref.schema_version {
+        return Err(DegradedReason::Stage2WeightsInvalid(format!(
+            "schema_version '{}' != manifest '{}'",
+            bundle.schema_version, weights_ref.schema_version
+        )));
+    }
+    bundle
+        .validate()
+        .map_err(DegradedReason::Stage2WeightsInvalid)?;
+    if !bundle
+        .evaluation_report_sha256
+        .eq_ignore_ascii_case(&manifest.evaluation_report_sha256)
+    {
+        return Err(DegradedReason::Stage2WeightsInvalid(
+            "evaluation_report_sha256 mismatch with signed manifest".into(),
+        ));
+    }
+    Ok(bundle)
+}
+
+/// Verifies a complete on-disk bundle directory containing `manifest.json`, `manifest.sig`, ONNX, and optional Stage-2 INT8 weights.
+pub fn verify_bundle_dir_with_stage2(
     bundle_dir: &Path,
     verifying_key: &VerifyingKey,
     min_rollback_generation: u64,
-) -> Result<ModelManifest, DegradedReason> {
+) -> Result<(ModelManifest, Option<Stage2WeightsBundleV1>), DegradedReason> {
     let manifest_path = bundle_dir.join("manifest.json");
     let sig_path = bundle_dir.join("manifest.sig");
 
@@ -237,7 +308,6 @@ pub fn verify_bundle_dir(
     let sig_str = std::fs::read_to_string(&sig_path)
         .map_err(|e| DegradedReason::BundleMissing(format!("{}: {e}", sig_path.display())))?;
 
-    // Preliminary parse to locate the ONNX filename
     let manifest_meta: serde_json::Value = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| DegradedReason::ManifestSchemaInvalid(e.to_string()))?;
 
@@ -245,18 +315,47 @@ pub fn verify_bundle_dir(
         .pointer("/onnx/file")
         .and_then(|v| v.as_str())
         .ok_or_else(|| DegradedReason::ManifestSchemaInvalid("missing /onnx/file field".into()))?;
+    validate_safe_relative_filename(onnx_file_name)?;
 
     let onnx_path = bundle_dir.join(onnx_file_name);
     let onnx_bytes = std::fs::read(&onnx_path)
         .map_err(|e| DegradedReason::BundleMissing(format!("{}: {e}", onnx_path.display())))?;
 
-    verify_manifest_and_onnx(
+    let manifest = verify_manifest_and_onnx(
         &manifest_bytes,
         &sig_str,
         &onnx_bytes,
         verifying_key,
         min_rollback_generation,
-    )
+    )?;
+
+    let stage2_bundle = if let Some(ref wref) = manifest.stage2_weights {
+        validate_safe_relative_filename(&wref.file)?;
+        let weights_path = bundle_dir.join(&wref.file);
+        let weights_bytes = std::fs::read(&weights_path).map_err(|e| {
+            DegradedReason::BundleMissing(format!("{}: {e}", weights_path.display()))
+        })?;
+        Some(verify_stage2_weights_bytes(
+            &manifest,
+            wref,
+            &weights_bytes,
+        )?)
+    } else {
+        None
+    };
+
+    Ok((manifest, stage2_bundle))
+}
+
+/// Verifies a complete on-disk bundle directory containing `manifest.json`, `manifest.sig`, and the ONNX file.
+pub fn verify_bundle_dir(
+    bundle_dir: &Path,
+    verifying_key: &VerifyingKey,
+    min_rollback_generation: u64,
+) -> Result<ModelManifest, DegradedReason> {
+    let (manifest, _) =
+        verify_bundle_dir_with_stage2(bundle_dir, verifying_key, min_rollback_generation)?;
+    Ok(manifest)
 }
 
 #[cfg(test)]
@@ -514,5 +613,114 @@ mod tests {
             let decoded = decode_base64(&encoded).expect("must decode valid base64");
             assert_eq!(decoded.as_slice(), original);
         }
+    }
+
+    #[test]
+    fn test_stage2_weights_signed_verification_and_tamper_rejection() {
+        use crate::stage2::{
+            CalibratedStage2Head, HEAD2A_FEATURE_DIM, HEAD2B_FEATURE_DIM, QuantizedLinear,
+            QuantizedMlp, STAGE2_WEIGHTS_SCHEMA_V1, Stage2WeightsBundleV1,
+        };
+
+        let (signing, verifying) = make_test_keypair();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "kavach_manifest_stage2_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).expect("mkdir temp");
+
+        let onnx_dummy = b"fake-onnx";
+        std::fs::write(temp_dir.join("model.onnx"), onnx_dummy).expect("write onnx");
+        let onnx_hash = hex::encode(Sha256::digest(onnx_dummy));
+        let eval_sha = "1".repeat(64);
+
+        let dummy_lin = |in_d: usize, out_d: usize| QuantizedLinear {
+            in_dim: in_d,
+            out_dim: out_d,
+            weights: vec![1; in_d * out_d],
+            bias_i32: vec![0; out_d],
+            input_scale: 1.0 / 127.0,
+            weight_scale: 0.01,
+            output_scale: 1.0 / 127.0,
+        };
+        let bundle = Stage2WeightsBundleV1 {
+            schema_version: STAGE2_WEIGHTS_SCHEMA_V1.to_string(),
+            head2a: CalibratedStage2Head {
+                model: QuantizedMlp {
+                    dims: vec![HEAD2A_FEATURE_DIM, 2, 1],
+                    layers: vec![dummy_lin(HEAD2A_FEATURE_DIM, 2), dummy_lin(2, 1)],
+                },
+                threshold: 0.25,
+            },
+            head2b: CalibratedStage2Head {
+                model: QuantizedMlp {
+                    dims: vec![HEAD2B_FEATURE_DIM, 2, 1],
+                    layers: vec![dummy_lin(HEAD2B_FEATURE_DIM, 2), dummy_lin(2, 1)],
+                },
+                threshold: 0.25,
+            },
+            dataset_manifest_sha256: "2".repeat(64),
+            evaluation_report_sha256: eval_sha.clone(),
+        };
+        let weights_bytes = serde_json::to_vec(&bundle).expect("serialize stage2");
+        std::fs::write(temp_dir.join("stage2.json"), &weights_bytes).expect("write stage2");
+        let weights_hash = hex::encode(Sha256::digest(&weights_bytes));
+
+        let manifest = ModelManifest {
+            artifact_version: ArtifactVersion { major: 1, minor: 0 },
+            bundle_version: "0.3.0-test".into(),
+            rollback_generation: 2,
+            created_at: "2026-12-09T00:00:00Z".into(),
+            key_id: "model-2026-a".into(),
+            onnx: OnnxMetadata {
+                file: "model.onnx".into(),
+                sha256: onnx_hash,
+                opset: 21,
+                quantization: "int8_qdq".into(),
+            },
+            stage2_weights: Some(Stage2WeightsRef {
+                file: "stage2.json".into(),
+                sha256: weights_hash,
+                schema_version: STAGE2_WEIGHTS_SCHEMA_V1.into(),
+            }),
+            tensors: vec![],
+            compatibility: CompatibilityMatrix {
+                detector: SemverRange {
+                    min_inclusive: "0.1.0".into(),
+                    max_exclusive: "0.9.0".into(),
+                },
+                onnx_runtime: SemverRange {
+                    min_inclusive: "1.20.0".into(),
+                    max_exclusive: "2.0.0".into(),
+                },
+            },
+            evaluation_report_sha256: eval_sha,
+            sbom_sha256: "3".repeat(64),
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest).expect("serialize manifest");
+        std::fs::write(temp_dir.join("manifest.json"), &manifest_bytes).expect("write manifest");
+        let sig = signing.sign(&Sha256::digest(&manifest_bytes));
+        std::fs::write(
+            temp_dir.join("manifest.sig"),
+            encode_base64(&sig.to_bytes()),
+        )
+        .expect("write sig");
+
+        let (verified_m, verified_s2) =
+            verify_bundle_dir_with_stage2(&temp_dir, &verifying, 1).expect("valid signed stage2");
+        assert_eq!(verified_m.bundle_version, "0.3.0-test");
+        assert!(verified_s2.is_some());
+
+        // Tampering stage2.json must fail closed with Stage2WeightsHashMismatch.
+        std::fs::write(temp_dir.join("stage2.json"), b"{\"tampered\":true}")
+            .expect("tamper stage2");
+        let err = verify_bundle_dir_with_stage2(&temp_dir, &verifying, 1).unwrap_err();
+        assert!(matches!(
+            err,
+            DegradedReason::Stage2WeightsHashMismatch { .. }
+        ));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

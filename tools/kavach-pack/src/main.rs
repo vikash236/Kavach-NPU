@@ -5,7 +5,11 @@
 mod onnx_builder;
 
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
-use kavach_core::manifest::{ModelManifest, encode_base64, verify_bundle_dir};
+use kavach_core::manifest::{
+    ModelManifest, Stage2WeightsRef, encode_base64, verify_bundle_dir,
+    verify_bundle_dir_with_stage2,
+};
+use kavach_core::stage2::Stage2WeightsBundleV1;
 use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
 use std::env;
@@ -40,6 +44,13 @@ SUBCOMMANDS:
                     --bundle <DIR>     Directory containing manifest.json, manifest.sig, onnx
                     --pubkey <FILE>    Optional public key file (default: built-in pinned reference key)
                     --rollback <GEN>   Minimum acceptable rollback generation (default: 1)
+
+    attach-stage2
+                Attach calibrated Stage-2 INT8 weights JSON to a bundle manifest (ADR 014)
+                Options:
+                    --bundle <DIR>     Target bundle directory containing manifest.json
+                    --weights <FILE>   Path to Stage-2 INT8 JSON exported by kavach-train
+                    --key <FILE>       Optional Ed25519 signing key to re-sign manifest.sig
 
     init-dev    Convenience command: generate keys, stub ONNX, manifest.json, and manifest.sig
                 Options:
@@ -214,8 +225,8 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     let verifying_key = load_verifying_key(pubkey_file.as_deref())?;
 
     println!("Verifying bundle in {}...", bundle_dir.display());
-    match verify_bundle_dir(bundle_dir, &verifying_key, min_rollback) {
-        Ok(manifest) => {
+    match verify_bundle_dir_with_stage2(bundle_dir, &verifying_key, min_rollback) {
+        Ok((manifest, stage2)) => {
             println!("\n[OK] Model bundle verified successfully!");
             println!(
                 "  Artifact Version: {}.{}",
@@ -227,6 +238,17 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
             println!("  ONNX File:        {}", manifest.onnx.file);
             println!("  ONNX SHA-256:     {}", manifest.onnx.sha256);
             println!("  ONNX Opset:       {}", manifest.onnx.opset);
+            if let (Some(wref), Some(s2)) = (&manifest.stage2_weights, &stage2) {
+                println!(
+                    "  Stage-2 Weights:  {} (sha256={}, head2a={:?}@{:.2}, head2b={:?}@{:.2})",
+                    wref.file,
+                    &wref.sha256[..16],
+                    s2.head2a.model.dims,
+                    s2.head2a.threshold,
+                    s2.head2b.model.dims,
+                    s2.head2b.threshold
+                );
+            }
             println!("  Tensors:          {} tensors", manifest.tensors.len());
             for t in &manifest.tensors {
                 println!(
@@ -368,6 +390,73 @@ pub fn create_dev_bundle(bundle_dir: &Path, keys_dir: &Path) -> Result<(), Strin
     Ok(())
 }
 
+fn cmd_attach_stage2(args: &[String]) -> Result<(), String> {
+    let bundle_dir_str = parse_arg(args, "--bundle").unwrap_or_else(|| "models/active".to_string());
+    let weights_file_str = parse_arg(args, "--weights")
+        .ok_or_else(|| "missing required --weights flag".to_string())?;
+    let key_file = parse_arg(args, "--key");
+
+    let bundle_dir = Path::new(&bundle_dir_str);
+    let weights_src = Path::new(&weights_file_str);
+    let weights_bytes = fs::read(weights_src)
+        .map_err(|e| format!("failed reading weights {}: {e}", weights_src.display()))?;
+    let bundle: Stage2WeightsBundleV1 = serde_json::from_slice(&weights_bytes)
+        .map_err(|e| format!("invalid Stage-2 weights JSON: {e}"))?;
+    bundle.validate()?;
+
+    let file_name = weights_src
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "invalid weights filename".to_string())?
+        .to_string();
+    let dest_weights = bundle_dir.join(&file_name);
+    if dest_weights != weights_src {
+        fs::write(&dest_weights, &weights_bytes)
+            .map_err(|e| format!("write {}: {e}", dest_weights.display()))?;
+    }
+    let weights_sha256 = hex::encode(Sha256::digest(&weights_bytes));
+
+    let manifest_path = bundle_dir.join("manifest.json");
+    let manifest_bytes = fs::read(&manifest_path)
+        .map_err(|e| format!("read manifest {}: {e}", manifest_path.display()))?;
+    let mut manifest: ModelManifest =
+        serde_json::from_slice(&manifest_bytes).map_err(|e| format!("parse manifest: {e}"))?;
+    manifest.stage2_weights = Some(Stage2WeightsRef {
+        file: file_name.clone(),
+        sha256: weights_sha256.clone(),
+        schema_version: bundle.schema_version.clone(),
+    });
+    manifest.evaluation_report_sha256 = bundle.evaluation_report_sha256.clone();
+
+    let updated_manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| format!("serialize updated manifest: {e}"))?;
+    fs::write(&manifest_path, &updated_manifest_bytes)
+        .map_err(|e| format!("write {}: {e}", manifest_path.display()))?;
+
+    println!(
+        "Attached Stage-2 weights '{}' (sha256={}) to {}",
+        file_name,
+        &weights_sha256[..16],
+        manifest_path.display()
+    );
+
+    if let Some(kf) = key_file {
+        let signing_key = load_signing_key(&kf)?;
+        let digest = Sha256::digest(&updated_manifest_bytes);
+        let sig = signing_key.sign(&digest);
+        let sig_b64 = encode_base64(&sig.to_bytes());
+        let sig_path = bundle_dir.join("manifest.sig");
+        fs::write(&sig_path, sig_b64).map_err(|e| format!("write {}: {e}", sig_path.display()))?;
+        println!("Re-signed manifest -> {}", sig_path.display());
+    } else {
+        println!(
+            "Reminder: run `kavach-pack sign --key <KEY> --manifest {}` to sign updated manifest.",
+            manifest_path.display()
+        );
+    }
+    Ok(())
+}
+
 fn cmd_init_dev(args: &[String]) -> Result<(), String> {
     let bundle_dir = PathBuf::from(
         parse_arg(args, "--bundle-dir").unwrap_or_else(|| "models/active".to_string()),
@@ -389,6 +478,7 @@ fn main() {
         "stub-onnx" => cmd_stub_onnx(&args[2..]),
         "sign" => cmd_sign(&args[2..]),
         "verify" => cmd_verify(&args[2..]),
+        "attach-stage2" => cmd_attach_stage2(&args[2..]),
         "init-dev" => cmd_init_dev(&args[2..]),
         "--help" | "-h" | "help" => {
             print_usage();
