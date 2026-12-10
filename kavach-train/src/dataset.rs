@@ -18,12 +18,14 @@ pub const HEAD2A_BLOCK_BYTES: usize = 4096;
 pub const HEAD2B_SEQ_STEPS: usize = 64;
 pub const HEAD2B_STEP_FEATURES: usize = 16;
 
-/// Explicit data provenance distinguishing host benign artifacts from controlled attack simulations.
+/// Explicit data provenance distinguishing host benign artifacts, isolated lab captures, and synthetic simulations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SampleProvenance {
     /// Non-secret local host workload bytes (ELF binaries, archives, source code, object artifacts).
     HostBenignWorkload,
+    /// Real fanotify / eBPF tcp_probe telemetry captured from isolated lab containers (Phase 3A+).
+    IsolatedLabCapture,
     /// Deterministic controlled simulation of high-entropy encryption, sparse striping, or C2 rhythms.
     ControlledSyntheticAttack,
     /// Controlled synthetic benign workload fallback when host filesystem samples are unavailable.
@@ -104,6 +106,8 @@ pub struct DatasetManifestV1 {
     pub validation_count: usize,
     pub test_count: usize,
     pub host_benign_count: usize,
+    pub lab_benign_count: usize,
+    pub lab_attack_count: usize,
     pub synthetic_benign_count: usize,
     pub synthetic_attack_count: usize,
     pub benign_source_groups: Vec<String>,
@@ -337,11 +341,7 @@ pub fn build_head2a_dataset() -> Result<(Vec<ByteSample>, DatasetManifestV1), St
                     sample_id: s.sample_id,
                     source_group: s.session_id,
                     split: s.split,
-                    provenance: if s.is_malicious {
-                        SampleProvenance::ControlledSyntheticAttack
-                    } else {
-                        SampleProvenance::HostBenignWorkload
-                    },
+                    provenance: SampleProvenance::IsolatedLabCapture,
                     is_malicious: s.is_malicious,
                     is_benign_high_entropy: s.is_benign_high_entropy,
                     bytes: Vec::new(),
@@ -550,11 +550,7 @@ pub fn build_head2b_dataset() -> Result<Vec<TemporalSample>, String> {
                     sample_id: s.sample_id,
                     source_group: s.session_id,
                     split: s.split,
-                    provenance: if s.is_malicious {
-                        SampleProvenance::ControlledSyntheticAttack
-                    } else {
-                        SampleProvenance::HostBenignWorkload
-                    },
+                    provenance: SampleProvenance::IsolatedLabCapture,
                     is_malicious: s.is_malicious,
                     steps,
                 });
@@ -570,6 +566,8 @@ fn summarize_head2a_manifest(samples: &[ByteSample]) -> Result<DatasetManifestV1
     let mut validation_count = 0usize;
     let mut test_count = 0usize;
     let mut host_benign_count = 0usize;
+    let mut lab_benign_count = 0usize;
+    let mut lab_attack_count = 0usize;
     let mut synthetic_benign_count = 0usize;
     let mut synthetic_attack_count = 0usize;
     let mut benign_groups = HashSet::new();
@@ -583,6 +581,13 @@ fn summarize_head2a_manifest(samples: &[ByteSample]) -> Result<DatasetManifestV1
         }
         match s.provenance {
             SampleProvenance::HostBenignWorkload => host_benign_count += 1,
+            SampleProvenance::IsolatedLabCapture => {
+                if s.is_malicious {
+                    lab_attack_count += 1;
+                } else {
+                    lab_benign_count += 1;
+                }
+            }
             SampleProvenance::ControlledSyntheticBenign => synthetic_benign_count += 1,
             SampleProvenance::ControlledSyntheticAttack => synthetic_attack_count += 1,
         }
@@ -609,6 +614,8 @@ fn summarize_head2a_manifest(samples: &[ByteSample]) -> Result<DatasetManifestV1
         validation_count,
         test_count,
         host_benign_count,
+        lab_benign_count,
+        lab_attack_count,
         synthetic_benign_count,
         synthetic_attack_count,
         benign_source_groups: benign_vec,
@@ -655,5 +662,42 @@ mod tests {
 
         let h2b = build_head2b_dataset().expect("build head2b dataset");
         assert!(!h2b.is_empty());
+
+        if let Some(phase3) = load_phase3_lab_corpus_if_present() {
+            let expected_2a_lab_benign = phase3
+                .head2a_samples
+                .iter()
+                .filter(|s| !s.is_malicious)
+                .count();
+            let expected_2a_lab_attack = phase3
+                .head2a_samples
+                .iter()
+                .filter(|s| s.is_malicious)
+                .count();
+            assert_eq!(manifest.lab_benign_count, expected_2a_lab_benign);
+            assert_eq!(manifest.lab_attack_count, expected_2a_lab_attack);
+            assert!(
+                h2a.iter()
+                    .filter(|s| s.provenance == SampleProvenance::ControlledSyntheticAttack)
+                    .all(|s| !s.source_group.starts_with("phase3-")),
+                "Phase 3A captures must not be tagged ControlledSyntheticAttack"
+            );
+
+            let h2b_lab_benign = h2b
+                .iter()
+                .filter(|s| s.provenance == SampleProvenance::IsolatedLabCapture && !s.is_malicious)
+                .count();
+            let h2b_lab_attack = h2b
+                .iter()
+                .filter(|s| s.provenance == SampleProvenance::IsolatedLabCapture && s.is_malicious)
+                .count();
+            assert_eq!(h2b_lab_benign + h2b_lab_attack, phase3.head2b_samples.len());
+            assert!(
+                h2b.iter()
+                    .filter(|s| s.provenance == SampleProvenance::HostBenignWorkload)
+                    .all(|s| !s.source_group.starts_with("phase3-")),
+                "Phase 3A captures must not be tagged HostBenignWorkload"
+            );
+        }
     }
 }

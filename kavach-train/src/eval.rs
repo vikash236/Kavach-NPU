@@ -46,6 +46,8 @@ pub struct EvaluationReportV1 {
     pub schema_version: String,
     pub dataset_manifest: DatasetManifestV1,
     pub head2b_host_benign_count: usize,
+    pub head2b_lab_benign_count: usize,
+    pub head2b_lab_attack_count: usize,
     pub head2b_synthetic_count: usize,
     pub head2a_threshold: f32,
     pub head2a_fp32_vs_int8_max_diff: f32,
@@ -339,12 +341,31 @@ pub fn build_stage2_artifacts(
         .iter()
         .filter(|s| s.provenance == SampleProvenance::HostBenignWorkload)
         .count();
-    let head2b_synthetic_count = h2b_samples.len().saturating_sub(head2b_host_benign_count);
+    let head2b_lab_benign_count = h2b_samples
+        .iter()
+        .filter(|s| s.provenance == SampleProvenance::IsolatedLabCapture && !s.is_malicious)
+        .count();
+    let head2b_lab_attack_count = h2b_samples
+        .iter()
+        .filter(|s| s.provenance == SampleProvenance::IsolatedLabCapture && s.is_malicious)
+        .count();
+    let head2b_synthetic_count = h2b_samples
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.provenance,
+                SampleProvenance::ControlledSyntheticBenign
+                    | SampleProvenance::ControlledSyntheticAttack
+            )
+        })
+        .count();
 
     let mut report = EvaluationReportV1 {
         schema_version: "kavach-eval-v1".to_string(),
         dataset_manifest: dataset_manifest.clone(),
         head2b_host_benign_count,
+        head2b_lab_benign_count,
+        head2b_lab_attack_count,
         head2b_synthetic_count,
         head2a_threshold: h2a_thresh,
         head2a_fp32_vs_int8_max_diff: h2a_diff,

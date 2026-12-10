@@ -171,15 +171,19 @@ fn main() {
 
             println!("=== Kavach-NPU Stage-2 Pure-Rust Calibration & Crossover Report ===");
             println!(
-                "  Dataset:   {} (train={}, val={}, test={}, host_benign={}, synth_benign={}, synth_attack={}, head2b_host={}, sha256={})",
+                "  Dataset:   {} (train={}, val={}, test={}, host_benign={}, lab_benign={}, lab_attack={}, synth_benign={}, synth_attack={}, head2b_host={}, head2b_lab_benign={}, head2b_lab_attack={}, sha256={})",
                 report.dataset_manifest.dataset_id,
                 report.dataset_manifest.train_count,
                 report.dataset_manifest.validation_count,
                 report.dataset_manifest.test_count,
                 report.dataset_manifest.host_benign_count,
+                report.dataset_manifest.lab_benign_count,
+                report.dataset_manifest.lab_attack_count,
                 report.dataset_manifest.synthetic_benign_count,
                 report.dataset_manifest.synthetic_attack_count,
                 report.head2b_host_benign_count,
+                report.head2b_lab_benign_count,
+                report.head2b_lab_attack_count,
                 &report.dataset_manifest.manifest_sha256[..16]
             );
             println!(
