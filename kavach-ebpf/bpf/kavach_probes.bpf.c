@@ -115,11 +115,11 @@ static __always_inline void fill_sock_fields(struct kavach_bpf_event *ev, const 
     ev->dport = (__u16)__builtin_bswap16(dport_be);
 
     if (family == AF_INET) {
-        CORE_READ_INTO(ev->src_ip, sk, __sk_common.skc_rcv_saddr);
-        CORE_READ_INTO(ev->dst_ip, sk, __sk_common.skc_daddr);
+        bpf_probe_read_kernel(ev->src_ip, 4, __builtin_preserve_access_index(&sk->__sk_common.skc_rcv_saddr));
+        bpf_probe_read_kernel(ev->dst_ip, 4, __builtin_preserve_access_index(&sk->__sk_common.skc_daddr));
     } else if (family == AF_INET6) {
-        CORE_READ_INTO(ev->src_ip, sk, __sk_common.skc_v6_rcv_saddr);
-        CORE_READ_INTO(ev->dst_ip, sk, __sk_common.skc_v6_daddr);
+        bpf_probe_read_kernel(ev->src_ip, 16, __builtin_preserve_access_index(&sk->__sk_common.skc_v6_rcv_saddr));
+        bpf_probe_read_kernel(ev->dst_ip, 16, __builtin_preserve_access_index(&sk->__sk_common.skc_v6_daddr));
     }
 }
 
