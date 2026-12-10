@@ -140,7 +140,7 @@ SPLITS=(train validation test)
 run_head2a_session() {
   local scenario="$1" split="$2" is_mal="$3" is_bhe="$4" idx="$5"
   local sess_id="phase3-${scenario}:sess-${split}-${idx}"
-  local wdir="$SCRATCH_ROOT/$sess_id"
+  local wdir="$SCRATCH_ROOT/${scenario}_${split}_${idx}"
   mkdir -p "$wdir"
 
   local msg
