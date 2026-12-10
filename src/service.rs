@@ -311,7 +311,11 @@ pub mod linux_service {
     pub const NOTIFY_USER_UNIT: &str = "kavach-notify.service";
     pub const BROKER_SOCKET_UNIT: &str = "kavach-broker.socket";
     pub const BROKER_SERVICE_UNIT: &str = "kavach-broker.service";
+    pub const DEFAULT_BIN_INSTALL_PATH: &str = "/usr/local/bin/kavach-npu";
+    pub const DEFAULT_INSTALL_LIB_DIR: &str = "/usr/local/lib/kavach";
     pub const DEFAULT_EBPF_INSTALL_OBJ: &str = "/usr/local/lib/kavach/kavach_probes.bpf.o";
+    pub const DEFAULT_EBPF_SRC_OBJ: &str = "kavach-ebpf/target/kavach_probes.bpf.o";
+    pub const DEFAULT_ACTIVE_MODELS_DIR: &str = "models/active";
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct LinuxUnitSpec {
@@ -324,6 +328,11 @@ pub mod linux_service {
     pub fn render_systemd_units(bin_path: &Path, ebpf_obj_path: &Path) -> Vec<LinuxUnitSpec> {
         let bin = bin_path.display();
         let ebpf_obj = ebpf_obj_path.display();
+        let work_dir = ebpf_obj_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new(DEFAULT_INSTALL_LIB_DIR))
+            .display();
 
         let observer = format!(
             r#"[Unit]
@@ -336,6 +345,7 @@ Type=simple
 User=kavach
 Group=kavach
 SupplementaryGroups=render systemd-journal
+WorkingDirectory={work_dir}
 RuntimeDirectory=kavach
 RuntimeDirectoryMode=0750
 StateDirectory=kavach
@@ -353,7 +363,7 @@ NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
 ProtectSystem=strict
-ProtectHome=read-only
+ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=no
 RestrictAddressFamilies=AF_UNIX
@@ -552,9 +562,11 @@ WantedBy=multi-user.target
 #[cfg(target_os = "linux")]
 pub mod manager {
     use super::linux_service::{
-        DEFAULT_EBPF_INSTALL_OBJ, EBPF_UNIT, FANOTIFY_UNIT, OBSERVER_UNIT,
+        DEFAULT_ACTIVE_MODELS_DIR, DEFAULT_BIN_INSTALL_PATH, DEFAULT_EBPF_INSTALL_OBJ,
+        DEFAULT_EBPF_SRC_OBJ, DEFAULT_INSTALL_LIB_DIR, EBPF_UNIT, FANOTIFY_UNIT, OBSERVER_UNIT,
         render_broker_systemd_units, render_systemd_units,
     };
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -579,15 +591,32 @@ pub mod manager {
     }
 
     fn ensure_kavach_user() -> Result<(), String> {
-        let check = Command::new("id").arg("kavach").output();
-        if let Ok(out) = check
-            && out.status.success()
-        {
+        let group_ok = Command::new("getent")
+            .args(["group", "kavach"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !group_ok {
+            let status = Command::new("groupadd")
+                .args(["--system", "kavach"])
+                .status()
+                .map_err(|e| format!("failed to run groupadd kavach: {e}"))?;
+            if !status.success() {
+                return Err(format!("groupadd kavach exited with status {status}"));
+            }
+        }
+
+        let user_ok = Command::new("id")
+            .arg("kavach")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if user_ok {
             return Ok(());
         }
         let status = Command::new("useradd")
             .args([
                 "--system",
+                "--gid",
+                "kavach",
                 "--no-create-home",
                 "--shell",
                 "/usr/sbin/nologin",
@@ -600,6 +629,94 @@ pub mod manager {
         } else {
             Err(format!("useradd kavach exited with status {status}"))
         }
+    }
+
+    pub(crate) fn stage_install_artifacts(
+        src_bin: &Path,
+        src_ebpf_obj: &Path,
+        src_models_dir: &Path,
+        dst_bin: &Path,
+        dst_lib_dir: &Path,
+    ) -> Result<(), String> {
+        if !src_bin.is_file() {
+            return Err(format!("binary missing at {}", src_bin.display()));
+        }
+        if !src_ebpf_obj.is_file() {
+            return Err(format!(
+                "eBPF object missing at {} (build with `cargo xtask build-ebpf`)",
+                src_ebpf_obj.display()
+            ));
+        }
+        if !src_models_dir.join("manifest.json").is_file()
+            || !src_models_dir.join("manifest.sig").is_file()
+        {
+            return Err(format!(
+                "signed bundle missing manifest.json/manifest.sig under {}",
+                src_models_dir.display()
+            ));
+        }
+
+        if let Some(bin_parent) = dst_bin.parent() {
+            std::fs::create_dir_all(bin_parent)
+                .map_err(|e| format!("mkdir {} failed: {e}", bin_parent.display()))?;
+        }
+        let dst_models_parent = dst_lib_dir.join("models");
+        let dst_models_dir = dst_models_parent.join("active");
+        std::fs::create_dir_all(&dst_models_dir)
+            .map_err(|e| format!("mkdir {} failed: {e}", dst_models_dir.display()))?;
+        for dir in [
+            dst_lib_dir,
+            dst_models_parent.as_path(),
+            dst_models_dir.as_path(),
+        ] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("chmod {} failed: {e}", dir.display()))?;
+        }
+
+        // Copy binary (staging via temp sibling + rename avoids ETXTBSY if upgrading).
+        let tmp_bin = dst_bin.with_extension("tmp");
+        std::fs::copy(src_bin, &tmp_bin).map_err(|e| {
+            format!(
+                "copy {} -> {} failed: {e}",
+                src_bin.display(),
+                tmp_bin.display()
+            )
+        })?;
+        std::fs::set_permissions(&tmp_bin, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod {} failed: {e}", tmp_bin.display()))?;
+        std::fs::rename(&tmp_bin, dst_bin)
+            .map_err(|e| format!("install {} failed: {e}", dst_bin.display()))?;
+
+        let dst_ebpf = dst_lib_dir.join("kavach_probes.bpf.o");
+        std::fs::copy(src_ebpf_obj, &dst_ebpf).map_err(|e| {
+            format!(
+                "copy {} -> {} failed: {e}",
+                src_ebpf_obj.display(),
+                dst_ebpf.display()
+            )
+        })?;
+        std::fs::set_permissions(&dst_ebpf, std::fs::Permissions::from_mode(0o644))
+            .map_err(|e| format!("chmod {} failed: {e}", dst_ebpf.display()))?;
+
+        for entry in std::fs::read_dir(src_models_dir)
+            .map_err(|e| format!("readdir {} failed: {e}", src_models_dir.display()))?
+        {
+            let entry = entry.map_err(|e| format!("readdir entry failed: {e}"))?;
+            let path = entry.path();
+            if path.is_file() {
+                let target = dst_models_dir.join(entry.file_name());
+                std::fs::copy(&path, &target).map_err(|e| {
+                    format!(
+                        "copy {} -> {} failed: {e}",
+                        path.display(),
+                        target.display()
+                    )
+                })?;
+                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644))
+                    .map_err(|e| format!("chmod {} failed: {e}", target.display()))?;
+            }
+        }
+        Ok(())
     }
 
     pub fn render_units_to_dir(
@@ -652,11 +769,21 @@ pub mod manager {
 
     pub fn install_service(binary_path: Option<&str>) -> Result<String, String> {
         ensure_kavach_user()?;
-        let exe = match binary_path {
+        let src_exe = match binary_path {
             Some(p) => PathBuf::from(p),
             None => std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?,
         };
-        let units = render_systemd_units(&exe, Path::new(DEFAULT_EBPF_INSTALL_OBJ));
+        let dst_bin = Path::new(DEFAULT_BIN_INSTALL_PATH);
+        let dst_lib_dir = Path::new(DEFAULT_INSTALL_LIB_DIR);
+        stage_install_artifacts(
+            &src_exe,
+            Path::new(DEFAULT_EBPF_SRC_OBJ),
+            Path::new(DEFAULT_ACTIVE_MODELS_DIR),
+            dst_bin,
+            dst_lib_dir,
+        )?;
+
+        let units = render_systemd_units(dst_bin, Path::new(DEFAULT_EBPF_INSTALL_OBJ));
         for unit in units {
             let dir = if unit.is_user_unit {
                 USER_UNIT_DIR
@@ -671,7 +798,9 @@ pub mod manager {
         run_systemctl(&["daemon-reload"])?;
         run_systemctl(&["enable", OBSERVER_UNIT, FANOTIFY_UNIT, EBPF_UNIT])?;
         Ok(format!(
-            "Installed and enabled split systemd units ({OBSERVER_UNIT}, {FANOTIFY_UNIT}, {EBPF_UNIT})."
+            "Staged {bin}, {lib}/kavach_probes.bpf.o, {lib}/models/active/ and enabled ({OBSERVER_UNIT}, {FANOTIFY_UNIT}, {EBPF_UNIT}).",
+            bin = dst_bin.display(),
+            lib = dst_lib_dir.display()
         ))
     }
 
@@ -773,6 +902,13 @@ mod tests {
         assert_eq!(observer.filename, linux_service::OBSERVER_UNIT);
         assert!(!observer.is_user_unit);
         assert!(observer.content.contains("User=kavach"));
+        assert!(observer.content.contains("Group=kavach"));
+        assert!(
+            observer
+                .content
+                .contains("WorkingDirectory=/usr/local/lib/kavach")
+        );
+        assert!(observer.content.contains("ProtectHome=yes"));
         assert!(observer.content.contains("RuntimeDirectory=kavach"));
         assert!(observer.content.contains("StateDirectory=kavach"));
         assert!(observer.content.contains("CapabilityBoundingSet=\n"));
@@ -822,5 +958,47 @@ mod tests {
         assert!(!broker_units[1].content.contains("CAP_SYS_ADMIN"));
         assert!(!broker_units[1].content.contains("CAP_BPF"));
         assert!(!broker_units[1].content.contains("LimitMEMLOCK=infinity"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_stage_install_artifacts_to_temp_rootfs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!("kavach_stage_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+
+        let fake_bin = tmp.join("src_bin");
+        let fake_ebpf = tmp.join("src_probes.bpf.o");
+        std::fs::write(&fake_bin, b"elf-bin").expect("write bin");
+        std::fs::write(&fake_ebpf, b"ebpf-elf").expect("write ebpf");
+
+        let dst_bin = tmp.join("usr/local/bin/kavach-npu");
+        let dst_lib = tmp.join("usr/local/lib/kavach");
+        manager::stage_install_artifacts(
+            &fake_bin,
+            &fake_ebpf,
+            std::path::Path::new("models/active"),
+            &dst_bin,
+            &dst_lib,
+        )
+        .expect("stage install artifacts");
+
+        assert!(dst_bin.is_file());
+        assert_eq!(
+            std::fs::metadata(&dst_bin).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(dst_lib.join("kavach_probes.bpf.o").is_file());
+        assert!(dst_lib.join("models/active/manifest.json").is_file());
+        assert!(dst_lib.join("models/active/manifest.sig").is_file());
+        assert!(
+            dst_lib
+                .join("models/active/kavach_stage2_int8.json")
+                .is_file()
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
