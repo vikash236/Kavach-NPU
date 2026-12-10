@@ -151,7 +151,7 @@ run_head2a_session() {
   }))' "$sess_id" "$scenario" "$split" "$is_mal" "$is_bhe" "$wdir")
   ctrl_send "$msg" >/dev/null
 
-  docker run --rm --network "$NET_NAME" -v "$wdir:/lab_vol" "$IMAGE" python3 - "$scenario" <<'PY'
+  docker run --rm --network "$NET_NAME" -v "$wdir:/lab_vol" "$IMAGE" python3 -c '
 import io, os, sys, tarfile, time
 scen = sys.argv[1]
 out_dir = "/lab_vol"
@@ -163,7 +163,6 @@ for i in range(6):
         data = os.urandom(16384)
         delay = 0.015
     elif scen in ("r2_sparse_encrypt", "r3_slow_sparse"):
-        # Alternating synthetic ciphertext/plaintext 4 KiB stripes (1:1 or 1:3)
         parts = []
         for b in range(4):
             take_enc = (b % 2 == 0) if (i % 2 == 0) else (b == 0)
@@ -172,7 +171,6 @@ for i in range(6):
         delay = 0.02 if scen == "r2_sparse_encrypt" else 0.30
     elif scen == "bio_compressed":
         buf = io.BytesIO()
-        # Write heterogeneous structured log lines (non-repetitive) so genuine gzip output >= 2 KiB
         lines = [
             f"{seed_base + i}:{j}:user_{j%17}:op=compile:dur_ms={(j*37+i*13)%991}:hash={(j*2654435761)&0xffffffff:08x}\n"
             for j in range(1800)
@@ -190,11 +188,16 @@ for i in range(6):
     with open(p, "wb") as f:
         f.write(data)
     time.sleep(delay)
-PY
+' "$scenario"
 
   local cnt
   cnt=$(ctrl_send "{\"cmd\":\"end_session\",\"session_id\":\"$sess_id\"}")
   echo "  $sess_id -> $cnt"
+  if [[ "$cnt" == "OK 0" ]]; then
+    echo "ERROR: $sess_id captured 0 fanotify samples!" >&2
+    cat /tmp/kavach-phase3-fanotify.log >&2 || true
+    exit 1
+  fi
   rm -rf "$wdir"
 }
 
@@ -220,7 +223,7 @@ run_head2b_session() {
   }))' "$sess_id" "$scenario" "$split" "$is_mal")
   ctrl_send "$msg" >/dev/null
 
-  docker run -d --rm --name "$srv_name" --network "$NET_NAME" "$IMAGE" python3 - <<'PY' >/dev/null
+  docker run -d --rm --name "$srv_name" --network "$NET_NAME" "$IMAGE" python3 -c '
 import socket
 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -234,33 +237,41 @@ while True:
     conn.sendall(data)
 conn.close()
 srv.close()
-PY
+' >/dev/null
   local srv_ip
   srv_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$srv_name")
 
-  docker run --rm --network "$NET_NAME" "$IMAGE" python3 - "$srv_ip" "$scenario" <<'PY'
+  docker run --rm --network "$NET_NAME" "$IMAGE" python3 -c '
 import random, socket, sys, time
 ip, scen = sys.argv[1], sys.argv[2]
 rng = random.Random(hash((ip, scen)) & 0xFFFFFFFF)
-sock = socket.create_connection((ip, 443), timeout=10)
+sock = None
+for _ in range(20):
+    try:
+        sock = socket.create_connection((ip, 443), timeout=10)
+        break
+    except OSError:
+        time.sleep(0.1)
+if sock is None:
+    raise SystemExit(f"failed to connect to {ip}:443")
 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 steps = 84
 for t in range(steps):
     if scen == "c1_tight_beacon":
         sz = 1320 if t >= 60 else 128
-        dt = 0.22 * rng.uniform(0.92, 1.08)
+        dt = 0.18 * rng.uniform(0.92, 1.08)
     elif scen == "c2_moderate_beacon":
         sz = 140
-        dt = 0.30 * rng.uniform(0.84, 1.16)
+        dt = 0.25 * rng.uniform(0.84, 1.16)
     elif scen == "c3_fast_beacon":
         sz = 256
-        dt = 0.14 * rng.uniform(0.95, 1.05)
+        dt = 0.15 * rng.uniform(0.95, 1.05)
     elif scen == "bnet_http2_keepalive":
         sz = rng.choice([48, 64, 96, 128])
-        dt = 0.24 * rng.uniform(0.55, 1.45)
+        dt = 0.22 * rng.uniform(0.55, 1.45)
     elif scen == "bnet_lsp_poll":
         sz = rng.randint(96, 480)
-        dt = rng.uniform(0.14, 0.52)
+        dt = rng.uniform(0.14, 0.48)
     elif scen == "bnet_tls_burst":
         sz = rng.randint(600, 1400)
         dt = rng.uniform(0.002, 0.008)
@@ -275,13 +286,18 @@ for t in range(steps):
         recvd += len(chunk)
     time.sleep(dt)
 sock.close()
-PY
+' "$srv_ip" "$scenario"
 
   docker rm -f "$srv_name" >/dev/null 2>&1 || true
   SRV_CONTAINER=""
   local cnt
   cnt=$(ctrl_send "{\"cmd\":\"end_session\",\"session_id\":\"$sess_id\"}")
   echo "  $sess_id -> $cnt"
+  if [[ "$cnt" == "OK 0" ]]; then
+    echo "ERROR: $sess_id captured 0 Head 2B windows!" >&2
+    cat /tmp/kavach-phase3-ebpf.log >&2 || true
+    exit 1
+  fi
 }
 
 for split_idx in 0 1 2; do
