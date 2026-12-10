@@ -411,29 +411,43 @@ pub fn run_phase3_lab_daemon(
     let mut tracker = LabFlowWindowTracker::new();
     let mut builder = Phase3CorpusBuilder::new();
     let mut finished = false;
+    let mut dbg = [0u64; 6]; // [total, cidr, tcp, dport_443, sport_443, max_flow]
 
     let drain_collectors = |ebpf_srv: &mut EbpfIngestServer,
                             fan_srv: &mut CollectorIngestServer,
                             trk: &mut LabFlowWindowTracker,
-                            bld: &mut Phase3CorpusBuilder| {
+                            bld: &mut Phase3CorpusBuilder,
+                            d: &mut [u64; 6]| {
         for msg in fan_srv.drain_messages(256) {
             if let CollectorMessage::Sample(job) = msg {
                 bld.record_head2a_payload(Path::new(&job.path), &job.payload);
             }
         }
         for msg in ebpf_srv.drain_messages(512) {
-            if let EbpfCollectorMessage::Event(ev) = msg
-                && flow_within_ipv4_cidr(ev.src_ip, ev.dst_ip, net_u32, mask_u32)
-                && ev.pid != 0
-                && (ev.dport == 443 || ev.dport == 8443)
-                && let Some(win) = trk.push_tcp_event(&ev)
-            {
-                bld.record_head2b_window(
-                    &win.steps,
-                    win.mean_dt_s,
-                    win.mean_cv,
-                    win.would_escalate,
-                );
+            if let EbpfCollectorMessage::Event(ev) = msg {
+                d[0] += 1;
+                if flow_within_ipv4_cidr(ev.src_ip, ev.dst_ip, net_u32, mask_u32) {
+                    d[1] += 1;
+                    if matches!(ev.kind, kavach_sensors::EbpfEventKind::TcpProbe) {
+                        d[2] += 1;
+                        if ev.sport == 443 || ev.sport == 8443 {
+                            d[4] += 1;
+                        }
+                        if ev.pid != 0 && (ev.dport == 443 || ev.dport == 8443) {
+                            d[3] += 1;
+                            let (win, seen) = trk.push_tcp_event_with_count(&ev);
+                            d[5] = d[5].max(seen);
+                            if let Some(win) = win {
+                                bld.record_head2b_window(
+                                    &win.steps,
+                                    win.mean_dt_s,
+                                    win.mean_cv,
+                                    win.would_escalate,
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
     };
@@ -444,6 +458,7 @@ pub fn run_phase3_lab_daemon(
             &mut fanotify_server,
             &mut tracker,
             &mut builder,
+            &mut dbg,
         );
 
         match ctrl_listener.accept() {
@@ -476,17 +491,20 @@ pub fn run_phase3_lab_daemon(
                             is_malicious,
                             is_benign_high_entropy,
                             watch_subdir,
-                        }) => builder
-                            .begin_session(ActiveLabSessionSpec {
-                                session_id,
-                                scenario,
-                                split,
-                                head,
-                                is_malicious,
-                                is_benign_high_entropy,
-                                watch_subdir: watch_subdir.map(PathBuf::from),
-                            })
-                            .map(|()| "OK".to_string()),
+                        }) => {
+                            dbg = [0u64; 6];
+                            builder
+                                .begin_session(ActiveLabSessionSpec {
+                                    session_id,
+                                    scenario,
+                                    split,
+                                    head,
+                                    is_malicious,
+                                    is_benign_high_entropy,
+                                    watch_subdir: watch_subdir.map(PathBuf::from),
+                                })
+                                .map(|()| "OK".to_string())
+                        }
                         Ok(LabControlCommand::EndSession { session_id }) => {
                             let drain_until = Instant::now() + Duration::from_millis(250);
                             while Instant::now() < drain_until {
@@ -495,10 +513,19 @@ pub fn run_phase3_lab_daemon(
                                     &mut fanotify_server,
                                     &mut tracker,
                                     &mut builder,
+                                    &mut dbg,
                                 );
                                 std::thread::sleep(Duration::from_millis(20));
                             }
-                            builder.end_session(&session_id).map(|n| format!("OK {n}"))
+                            builder.end_session(&session_id).map(|n| {
+                                if n == 0 {
+                                    eprintln!(
+                                        "DEBUG {session_id}: ebpf_total={} cidr={} tcp={} dport_443={} sport_443={} max_flow={}",
+                                        dbg[0], dbg[1], dbg[2], dbg[3], dbg[4], dbg[5]
+                                    );
+                                }
+                                format!("OK {n}")
+                            })
                         }
                         Ok(LabControlCommand::Finish) => {
                             finished = true;

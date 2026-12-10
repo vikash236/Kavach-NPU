@@ -289,10 +289,18 @@ impl LabFlowWindowTracker {
 
     /// Feeds one `TcpProbe` event and emits a window at step 64 and every 16 packets thereafter.
     pub fn push_tcp_event(&mut self, ev: &EbpfTelemetryEvent) -> Option<LabFlowWindow> {
+        self.push_tcp_event_with_count(ev).0
+    }
+
+    /// Feeds one `TcpProbe` event returning `(optional_window, total_seen_for_flow)`.
+    pub fn push_tcp_event_with_count(
+        &mut self,
+        ev: &EbpfTelemetryEvent,
+    ) -> (Option<LabFlowWindow>, u64) {
         if !matches!(ev.kind, EbpfEventKind::TcpProbe)
             || (ev.family != AF_INET && ev.family != AF_INET6)
         {
-            return None;
+            return (None, 0);
         }
         let key = FlowKey::new(
             ev.src_ip,
@@ -301,7 +309,7 @@ impl LabFlowWindowTracker {
             ev.dport,
             ev.protocol.min(255) as u8,
         );
-        self.inner.record_lab_window(key, ev)
+        self.inner.record_lab_window_with_count(key, ev)
     }
 }
 
@@ -339,26 +347,34 @@ impl Stage2FlowTracker {
         self.flows.get_mut(key)
     }
 
-    fn record_lab_window(
+    fn record_lab_window_with_count(
         &mut self,
         key: FlowKey,
         ev: &EbpfTelemetryEvent,
-    ) -> Option<LabFlowWindow> {
-        let entry = self.ensure_entry(&key)?;
+    ) -> (Option<LabFlowWindow>, u64) {
+        let Some(entry) = self.ensure_entry(&key) else {
+            return (None, 0);
+        };
         entry.push_packet(ev);
-        if entry.total_seen >= HEAD2B_SEQ_STEPS as u64 && (entry.total_seen % 16) == 0 {
-            let steps = entry.as_window()?;
-            let (mean_dt_s, mean_cv) = entry.window_timing_stats()?;
+        let seen = entry.total_seen;
+        if seen >= HEAD2B_SEQ_STEPS as u64
+            && (seen % 16) == 0
+            && let (Some(steps), Some((mean_dt_s, mean_cv))) =
+                (entry.as_window(), entry.window_timing_stats())
+        {
             let would_escalate = entry.should_escalate();
-            Some(LabFlowWindow {
-                flow_key: key,
-                steps,
-                mean_dt_s,
-                mean_cv,
-                would_escalate,
-            })
+            (
+                Some(LabFlowWindow {
+                    flow_key: key,
+                    steps,
+                    mean_dt_s,
+                    mean_cv,
+                    would_escalate,
+                }),
+                seen,
+            )
         } else {
-            None
+            (None, seen)
         }
     }
 
