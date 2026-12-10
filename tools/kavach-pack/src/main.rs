@@ -51,6 +51,8 @@ SUBCOMMANDS:
                     --bundle <DIR>     Target bundle directory containing manifest.json
                     --weights <FILE>   Path to Stage-2 INT8 JSON exported by kavach-train
                     --key <FILE>       Optional Ed25519 signing key to re-sign manifest.sig
+                    --key-id <ID>      Optional updated key_id (e.g. reference-model-2026-c)
+                    --rollback <GEN>   Optional updated rollback_generation
 
     init-dev    Convenience command: generate keys, stub ONNX, manifest.json, and manifest.sig
                 Options:
@@ -300,9 +302,9 @@ pub fn create_dev_bundle(bundle_dir: &Path, keys_dir: &Path) -> Result<(), Strin
     "minor": 0
   }},
   "bundle_version": "0.1.0-dev",
-  "rollback_generation": 1,
+  "rollback_generation": 2,
   "created_at": "2026-09-23T00:00:00Z",
-  "key_id": "reference-model-2026-b",
+  "key_id": "reference-model-2026-c",
   "onnx": {{
     "file": "kavach_multitask_int8.onnx",
     "sha256": "{onnx_sha256}",
@@ -395,6 +397,13 @@ fn cmd_attach_stage2(args: &[String]) -> Result<(), String> {
     let weights_file_str = parse_arg(args, "--weights")
         .ok_or_else(|| "missing required --weights flag".to_string())?;
     let key_file = parse_arg(args, "--key");
+    let key_id_override = parse_arg(args, "--key-id");
+    let rollback_override: Option<u64> = parse_arg(args, "--rollback")
+        .map(|s| {
+            s.parse::<u64>()
+                .map_err(|e| format!("invalid --rollback '{s}': {e}"))
+        })
+        .transpose()?;
 
     let bundle_dir = Path::new(&bundle_dir_str);
     let weights_src = Path::new(&weights_file_str);
@@ -421,6 +430,12 @@ fn cmd_attach_stage2(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("read manifest {}: {e}", manifest_path.display()))?;
     let mut manifest: ModelManifest =
         serde_json::from_slice(&manifest_bytes).map_err(|e| format!("parse manifest: {e}"))?;
+    if let Some(kid) = key_id_override {
+        manifest.key_id = kid;
+    }
+    if let Some(rgen) = rollback_override {
+        manifest.rollback_generation = rgen;
+    }
     manifest.stage2_weights = Some(Stage2WeightsRef {
         file: file_name.clone(),
         sha256: weights_sha256.clone(),

@@ -2,13 +2,13 @@
 
 use ed25519_dalek::VerifyingKey;
 
-/// Rotated Ed25519 public key for the explicitly non-production reference bundle.
+/// Rotated Ed25519 public key (`reference-model-2026-c`) for the reference model bundle.
 ///
-/// The value is replaced during the audited rotation procedure in ADR 009. Private
-/// signing material is deliberately never compiled into or committed to this crate.
+/// Replaces `reference-model-2026-b` per audited rotation procedure (ADR 004 / ADR 009).
+/// Private signing material is deliberately never compiled into or committed to this crate.
 pub const PINNED_REFERENCE_PUBLIC_KEY: [u8; 32] = [
-    216, 16, 13, 239, 132, 89, 195, 213, 92, 112, 152, 19, 86, 109, 193, 194, 113, 140, 2, 74, 6,
-    25, 162, 54, 197, 120, 188, 223, 15, 14, 234, 175,
+    95, 17, 33, 219, 39, 213, 214, 184, 146, 0, 37, 239, 116, 190, 133, 107, 56, 154, 4, 249, 243,
+    34, 135, 228, 30, 181, 231, 61, 9, 205, 1, 249,
 ];
 
 /// Returns the pinned reference-bundle verification key.

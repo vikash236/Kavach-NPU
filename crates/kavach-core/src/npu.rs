@@ -113,7 +113,7 @@ impl NpuSession {
                 return Self::new_degraded(
                     DegradedReason::ManifestSignatureInvalid(format!("invalid verifying key: {e}")),
                     config.model.minimum_rollback_generation,
-                    "reference-model-2026-b",
+                    "reference-model-2026-c",
                 );
             }
         };
@@ -130,7 +130,7 @@ impl NpuSession {
                         Err(e) => Self::new_degraded(
                             DegradedReason::Stage2WeightsInvalid(e),
                             config.model.minimum_rollback_generation,
-                            "reference-model-2026-b",
+                            "reference-model-2026-c",
                         ),
                     }
                 } else {
@@ -140,7 +140,7 @@ impl NpuSession {
             Err(reason) => Self::new_degraded(
                 reason,
                 config.model.minimum_rollback_generation,
-                "reference-model-2026-b",
+                "reference-model-2026-c",
             ),
         }
     }
@@ -278,7 +278,7 @@ mod tests {
             bundle_version: "1.0.0".into(),
             rollback_generation: 42,
             created_at: "2026-09-09T00:00:00Z".into(),
-            key_id: "reference-model-2026-b".into(),
+            key_id: "reference-model-2026-c".into(),
             onnx: crate::manifest::OnnxMetadata {
                 file: "kavach_multitask_int8.onnx".into(),
                 sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
@@ -322,7 +322,7 @@ mod tests {
         let session = NpuSession::new_degraded(
             DegradedReason::ManifestSignatureInvalid("tampered".into()),
             42,
-            "reference-model-2026-b",
+            "reference-model-2026-c",
         );
         assert!(session.is_degraded());
 

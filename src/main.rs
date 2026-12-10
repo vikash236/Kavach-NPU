@@ -1602,7 +1602,7 @@ mod tests {
         let output = format!("{}", report);
         assert!(output.contains("Kavach-NPU status: DEGRADED_OBSERVER"));
         assert!(output.contains("model.reason: bundle_missing"));
-        assert!(output.contains("model.expected_key_id: reference-model-2026-b"));
+        assert!(output.contains("model.expected_key_id: reference-model-2026-c"));
         assert!(output.contains("enforcement: DISABLED (model-driven actions denied)"));
         assert!(output.contains("telemetry: OBSERVER_ONLY"));
     }
