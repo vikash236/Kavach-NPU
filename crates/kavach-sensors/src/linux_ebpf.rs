@@ -37,6 +37,10 @@ pub const MAX_EBPF_IPC_LINE_BYTES: usize = 16 * 1024;
 
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 10;
+const PF_KTHREAD: u32 = 0x0020_0000;
+const MAX_CACHED_PID_KTHREAD: usize = 512;
+const HEAD2B_ESCALATE_MIN_MEAN_DT_S: f32 = 0.10;
+const HEAD2B_ESCALATE_MAX_MEAN_CV: f32 = 0.45;
 
 /// Tracepoint event kind emitted by `kavach_probes.bpf.c`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,6 +230,16 @@ impl Stage2FlowHistory {
         self.total_seen = self.total_seen.saturating_add(1);
     }
 
+    fn should_escalate(&self) -> bool {
+        if self.steps.len() < HEAD2B_SEQ_STEPS {
+            return false;
+        }
+        let n = self.steps.len() as f32;
+        let mean_dt_s = (self.steps.iter().map(|r| r[0]).sum::<f32>() / n) * 2.0;
+        let mean_cv = self.steps.iter().map(|r| r[1]).sum::<f32>() / n;
+        mean_dt_s >= HEAD2B_ESCALATE_MIN_MEAN_DT_S && mean_cv <= HEAD2B_ESCALATE_MAX_MEAN_CV
+    }
+
     fn as_window(&self) -> Option<[[f32; HEAD2B_STEP_FEATURES]; HEAD2B_SEQ_STEPS]> {
         if self.steps.len() < HEAD2B_SEQ_STEPS {
             return None;
@@ -275,10 +289,86 @@ impl Stage2FlowTracker {
         }
         let entry = self.flows.get_mut(&key)?;
         entry.push_packet(ev);
-        if entry.total_seen >= HEAD2B_SEQ_STEPS as u64 && (entry.total_seen % 16) == 0 {
+        if entry.total_seen >= HEAD2B_SEQ_STEPS as u64
+            && (entry.total_seen % 16) == 0
+            && entry.should_escalate()
+        {
             entry.as_window()
         } else {
             None
+        }
+    }
+}
+
+/// Parses a `/proc/<pid>/stat` line and returns `true` when `ppid == 2` or `PF_KTHREAD` is set.
+pub fn parse_proc_stat_is_kthread(stat_line: &str) -> bool {
+    let Some(close_paren) = stat_line.rfind(')') else {
+        return false;
+    };
+    let tail = stat_line.get(close_paren + 1..).unwrap_or("");
+    let mut fields = tail.split_whitespace();
+    let _state = fields.next();
+    let Some(ppid) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return false;
+    };
+    if ppid == 2 {
+        return true;
+    }
+    // After `state` [0] and `ppid` [1], fields [2..=5] are pgrp, session, tty_nr, tpgid; [6] is flags.
+    let flags = fields
+        .nth(4)
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    (flags & PF_KTHREAD) != 0
+}
+
+struct KernelThreadCache {
+    order: VecDeque<u32>,
+    entries: HashMap<u32, bool>,
+}
+
+impl KernelThreadCache {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::new(),
+            entries: HashMap::new(),
+        }
+    }
+
+    fn is_kernel_thread(&mut self, pid: u32) -> bool {
+        if pid == 0 {
+            return true;
+        }
+        if let Some(&cached) = self.entries.get(&pid) {
+            return cached;
+        }
+        let is_kt = Self::probe_proc_stat(pid);
+        if self.entries.len() >= MAX_CACHED_PID_KTHREAD
+            && let Some(evict) = self.order.pop_front()
+        {
+            self.entries.remove(&evict);
+        }
+        self.order.push_back(pid);
+        self.entries.insert(pid, is_kt);
+        is_kt
+    }
+
+    fn invalidate(&mut self, pid: u32) {
+        self.entries.remove(&pid);
+    }
+
+    fn probe_proc_stat(pid: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let Ok(content) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                return false;
+            };
+            parse_proc_stat_is_kthread(&content)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pid;
+            false
         }
     }
 }
@@ -289,6 +379,7 @@ pub struct EbpfTelemetryProcessor {
     events: Arc<Mutex<EventSubscriber>>,
     stage2: Option<Arc<Stage2RuntimeVerifier>>,
     stage2_flows: Mutex<Stage2FlowTracker>,
+    kthread_cache: Mutex<KernelThreadCache>,
 }
 
 impl EbpfTelemetryProcessor {
@@ -298,6 +389,7 @@ impl EbpfTelemetryProcessor {
             events,
             stage2: None,
             stage2_flows: Mutex::new(Stage2FlowTracker::new()),
+            kthread_cache: Mutex::new(KernelThreadCache::new()),
         }
     }
 
@@ -310,7 +402,34 @@ impl EbpfTelemetryProcessor {
         &self.beacon
     }
 
+    fn is_kernel_thread(&self, pid: u32) -> bool {
+        if pid == 0 {
+            return true;
+        }
+        self.kthread_cache
+            .lock()
+            .map(|mut c| c.is_kernel_thread(pid))
+            .unwrap_or(false)
+    }
+
     pub fn process_event(&self, ev: &EbpfTelemetryEvent, now_unix_ms: u64) -> EbpfProcessOutcome {
+        if matches!(ev.kind, EbpfEventKind::ProcessExit) {
+            if let Ok(mut c) = self.kthread_cache.lock() {
+                c.invalidate(ev.pid);
+            }
+            return EbpfProcessOutcome {
+                flow_alert: None,
+                stage2_flow: None,
+                exec_alert: None,
+            };
+        }
+        if self.is_kernel_thread(ev.pid) {
+            return EbpfProcessOutcome {
+                flow_alert: None,
+                stage2_flow: None,
+                exec_alert: None,
+            };
+        }
         match ev.kind {
             EbpfEventKind::TcpProbe => {
                 if ev.family != AF_INET && ev.family != AF_INET6 {
@@ -854,8 +973,8 @@ mod tests {
         assert_eq!(msgs, vec![msg]);
     }
 
-    #[test]
-    fn test_ebpf_processor_stage2_flow_escalation() {
+    #[cfg(test)]
+    fn test_stage2_flow_verifier() -> Arc<Stage2RuntimeVerifier> {
         use kavach_core::stage2::{
             CalibratedStage2Head, HEAD2A_FEATURE_DIM, HEAD2B_FEATURE_DIM, QuantizedLinear,
             QuantizedMlp, STAGE2_WEIGHTS_SCHEMA_V1, Stage2WeightsBundleV1,
@@ -923,12 +1042,16 @@ mod tests {
             dataset_manifest_sha256: "a".repeat(64),
             evaluation_report_sha256: "b".repeat(64),
         };
-        let verifier = Arc::new(Stage2RuntimeVerifier::new(bundle).expect("verifier"));
+        Arc::new(Stage2RuntimeVerifier::new(bundle).expect("verifier"))
+    }
+
+    #[test]
+    fn test_ebpf_processor_stage2_flow_escalation() {
         let processor = EbpfTelemetryProcessor::new(
             Arc::new(Mutex::new(TcnEngine::new())),
             Arc::new(Mutex::new(EventSubscriber::new())),
         )
-        .with_stage2_verifier(Some(verifier));
+        .with_stage2_verifier(Some(test_stage2_flow_verifier()));
 
         let mut evaluated = false;
         for i in 1..=64u64 {
@@ -956,5 +1079,97 @@ mod tests {
             evaluated,
             "64th packet must trigger Stage-2 Head 2B evaluation"
         );
+    }
+
+    #[test]
+    fn test_parse_proc_stat_is_kthread_handles_napi_and_userspace() {
+        let napi = "986 (napi/phy0-0) S 2 0 0 0 -1 2129984 0 0 0 0 0 497 0 0 20 0 1 0 347 0 0 18446744073709551615 0 0 0 0 0 0 0 2147483647 0 0 0 0 17 9 0 0 0 0 0 0 0 0 0 0 0 0 0";
+        assert!(parse_proc_stat_is_kthread(napi));
+
+        let user_with_parens = "1234 (Web Content (GPU)) S 1000 1000 1000 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0 0";
+        assert!(!parse_proc_stat_is_kthread(user_with_parens));
+
+        let kthread_flag_non_ppid2 =
+            "25 (kworker/u16:2) I 1 0 0 0 -1 69238848 0 0 0 0 0 0 0 0 0 -20 1 0 10 0 0 0";
+        assert!(parse_proc_stat_is_kthread(kthread_flag_non_ppid2));
+    }
+
+    #[test]
+    fn test_ebpf_processor_drops_pid_zero_and_non_periodic_bursts() {
+        let processor = EbpfTelemetryProcessor::new(
+            Arc::new(Mutex::new(TcnEngine::new())),
+            Arc::new(Mutex::new(EventSubscriber::new())),
+        )
+        .with_stage2_verifier(Some(test_stage2_flow_verifier()));
+
+        // PID 0 (swapper/softirq) must never feed beacon tracking or Stage-2 even on periodic 500ms flows.
+        for i in 1..=64u64 {
+            let frame = encode_raw_frame(
+                i * 500_000_000,
+                0,
+                0,
+                3,
+                AF_INET,
+                40000,
+                443,
+                128,
+                &[10, 0, 0, 9],
+                &[203, 0, 113, 99],
+                "swapper/0",
+            );
+            let ev = decode_ebpf_event(&frame).expect("decode");
+            let out = processor.process_event(&ev, i * 500);
+            assert!(out.flow_alert.is_none());
+            assert!(out.stage2_flow.is_none());
+            assert!(out.exec_alert.is_none());
+        }
+
+        // Fast TLS download bursts (2 ms spacing, mean_dt_s < 0.10 s) must not escalate into Head 2B.
+        for i in 1..=64u64 {
+            let frame = encode_raw_frame(
+                i * 2_000_000,
+                12073,
+                1000,
+                3,
+                AF_INET,
+                40001,
+                443,
+                1200,
+                &[10, 0, 0, 9],
+                &[203, 0, 113, 100],
+                "language_server",
+            );
+            let ev = decode_ebpf_event(&frame).expect("decode");
+            let out = processor.process_event(&ev, i * 2);
+            assert!(
+                out.stage2_flow.is_none(),
+                "fast streaming burst must not escalate into Head 2B"
+            );
+        }
+
+        // High-jitter alternating interactive bursts (1 ms / 600 ms -> mean CV > 0.45) must not escalate.
+        let mut ts_ns = 1_000_000_000u64;
+        for i in 1..=64u64 {
+            ts_ns += if i % 2 == 0 { 1_000_000 } else { 600_000_000 };
+            let frame = encode_raw_frame(
+                ts_ns,
+                11754,
+                1000,
+                3,
+                AF_INET,
+                40002,
+                443,
+                300,
+                &[10, 0, 0, 9],
+                &[203, 0, 113, 101],
+                "antigravity",
+            );
+            let ev = decode_ebpf_event(&frame).expect("decode");
+            let out = processor.process_event(&ev, ts_ns / 1_000_000);
+            assert!(
+                out.stage2_flow.is_none(),
+                "high-jitter interactive HTTPS must not escalate into Head 2B"
+            );
+        }
     }
 }

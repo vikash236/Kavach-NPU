@@ -11,6 +11,7 @@
 #define BPF_MAP_TYPE_RINGBUF 27
 #define AF_INET 2
 #define AF_INET6 10
+#define PF_KTHREAD 0x00200000
 
 #define __uint(name, val) int (*name)[val]
 #define __type(name, val) typeof(val) *name
@@ -24,6 +25,7 @@ static __u64 (*bpf_get_current_uid_gid)(void) = (void *)15;
 static long (*bpf_get_current_comm)(void *buf, __u32 size_of_buf) = (void *)16;
 static long (*bpf_probe_read_kernel)(void *dst, __u32 size, const void *unsafe_ptr) = (void *)113;
 static long (*bpf_probe_read_kernel_str)(void *dst, __u32 size, const void *unsafe_ptr) = (void *)115;
+static void *(*bpf_get_current_task)(void) = (void *)35;
 
 #define CORE_READ_INTO(dst, src, field) \
     bpf_probe_read_kernel((dst), sizeof(*(dst)), __builtin_preserve_access_index(&(src)->field))
@@ -66,7 +68,26 @@ static __always_inline void increment_drops(void) {
     }
 }
 
+static __always_inline int is_kernel_thread_context(void) {
+    __u32 pid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+    if (pid == 0) {
+        return 1;
+    }
+    const struct task_struct *task = (const struct task_struct *)bpf_get_current_task();
+    if (!task) {
+        return 1;
+    }
+    unsigned int flags = 0;
+    if (bpf_probe_read_kernel(&flags, sizeof(flags), __builtin_preserve_access_index(&task->flags)) < 0) {
+        return 1;
+    }
+    return (flags & PF_KTHREAD) ? 1 : 0;
+}
+
 static __always_inline struct kavach_bpf_event *reserve_event(__u16 kind) {
+    if (is_kernel_thread_context()) {
+        return 0;
+    }
     struct kavach_bpf_event *ev = bpf_ringbuf_reserve(&EVENTS, sizeof(*ev), 0);
     if (!ev) {
         increment_drops();
