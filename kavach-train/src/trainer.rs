@@ -106,11 +106,12 @@ pub fn train_and_quantize(
     Ok((mlp, quant))
 }
 
-/// Chooses the calibration threshold on `DataSplit::Validation` maximizing F1-style attack separation
-/// while penalizing benign false positives.
+/// Chooses the calibration threshold on `DataSplit::Validation` maximizing attack separation
+/// while penalizing benign false positives, centering across any tied plateau instead of
+/// hugging the `0.20` grid floor.
 pub fn calibrate_threshold(scores: &[(f32, bool)]) -> f32 {
-    let mut best_thresh = 0.50f32;
     let mut best_score = f32::NEG_INFINITY;
+    let mut tied_steps: Vec<u32> = Vec::new();
 
     for step in 20..=85 {
         let t = (step as f32) / 100.0;
@@ -128,10 +129,33 @@ pub fn calibrate_threshold(scores: &[(f32, bool)]) -> f32 {
         }
         // Favor strict low FPR alongside high attack recall.
         let utility = tp - 3.0 * fp - 1.5 * fn_;
-        if utility > best_score {
+        if utility > best_score + 1e-5 {
             best_score = utility;
-            best_thresh = t;
+            tied_steps.clear();
+            tied_steps.push(step);
+        } else if (utility - best_score).abs() <= 1e-5 {
+            tied_steps.push(step);
         }
     }
-    best_thresh
+
+    if let (Some(&first), Some(&last)) = (tied_steps.first(), tied_steps.last()) {
+        let mid_percent = ((first + last) as f32) * 0.5;
+        return (mid_percent.round() / 100.0).clamp(0.20, 0.85);
+    }
+    0.50
+}
+
+#[cfg(test)]
+mod tests {
+    use super::calibrate_threshold;
+
+    #[test]
+    fn test_calibrate_threshold_centers_separable_plateau() {
+        let scores = vec![(0.05, false), (0.12, false), (0.88, true), (0.95, true)];
+        let thresh = calibrate_threshold(&scores);
+        assert!(
+            (0.45..=0.60).contains(&thresh),
+            "expected centered threshold on separable split, got {thresh}"
+        );
+    }
 }

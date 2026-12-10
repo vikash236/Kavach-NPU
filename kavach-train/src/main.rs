@@ -1,5 +1,8 @@
+use kavach_core::stage2::Stage2WeightsBundleV1;
 use kavach_train::capture::write_captured_telemetry;
-use kavach_train::eval::{export_calibrated_weights_bundle, run_stage2_evaluation};
+use kavach_train::eval::{
+    export_calibrated_weights_bundle, export_head2b_preserving_head2a, run_stage2_evaluation,
+};
 use std::path::PathBuf;
 
 fn main() {
@@ -10,7 +13,22 @@ fn main() {
             .find(|w| w[0] == "--out")
             .map(|w| PathBuf::from(&w[1]))
             .unwrap_or_else(|| PathBuf::from("kavach_stage2_int8.json"));
-        match export_calibrated_weights_bundle() {
+        let preserve_path = args
+            .windows(2)
+            .find(|w| w[0] == "--preserve-head2a")
+            .map(|w| PathBuf::from(&w[1]));
+        let export_result = if let Some(ref base_path) = preserve_path {
+            std::fs::read(base_path)
+                .map_err(|e| format!("failed reading {}: {e}", base_path.display()))
+                .and_then(|bytes| {
+                    serde_json::from_slice::<Stage2WeightsBundleV1>(&bytes)
+                        .map_err(|e| format!("invalid base Stage-2 JSON: {e}"))
+                })
+                .and_then(|base| export_head2b_preserving_head2a(base).map(|(_, b)| b))
+        } else {
+            export_calibrated_weights_bundle()
+        };
+        match export_result {
             Ok(bundle) => {
                 if let Some(parent) = out_path.parent()
                     && !parent.as_os_str().is_empty()

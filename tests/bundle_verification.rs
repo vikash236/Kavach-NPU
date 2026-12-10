@@ -10,12 +10,12 @@ fn test_live_active_bundle_verification() {
     let bundle_path = PathBuf::from("models/active");
     let vk = pinned_reference_verifying_key();
     let (manifest, stage2) =
-        kavach_core::manifest::verify_bundle_dir_with_stage2(&bundle_path, &vk, 2)
+        kavach_core::manifest::verify_bundle_dir_with_stage2(&bundle_path, &vk, 3)
             .expect("bundle must verify");
 
     assert_eq!(manifest.bundle_version, "0.1.0-reference");
     assert_eq!(manifest.key_id, "reference-model-2026-c");
-    assert_eq!(manifest.rollback_generation, 2);
+    assert_eq!(manifest.rollback_generation, 3);
     assert_eq!(manifest.onnx.opset, 21);
     assert_eq!(manifest.onnx.quantization, "int8_qdq");
     assert_eq!(manifest.tensors.len(), 6);
@@ -113,13 +113,13 @@ fn test_rollback_rejection_degrades_gracefully() {
     copy_dir("models/active", &tmp_dir);
 
     let vk = pinned_reference_verifying_key();
-    // Bundle generation is 2; require 42
+    // Bundle generation is 3; require 42
     let err = verify_bundle_dir(&tmp_dir, &vk, 42).unwrap_err();
     assert!(matches!(
         err,
         DegradedReason::RollbackRejected {
             minimum: 42,
-            actual: 2
+            actual: 3
         }
     ));
 
@@ -131,6 +131,101 @@ fn test_rollback_rejection_degrades_gracefully() {
     assert!(session.format_status_report().contains("rollback_rejected"));
 
     let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_live_active_bundle_head2b_slow_periodic_port443_benign_vs_c2() {
+    use kavach_beacon::TcnEngine;
+    use kavach_events::EventSubscriber;
+    use kavach_sensors::{EbpfEventKind, EbpfTelemetryEvent, EbpfTelemetryProcessor};
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::{Arc, Mutex};
+
+    let config = KavachConfig::safe_defaults();
+    let session = NpuSession::from_config(&config, &PINNED_REFERENCE_PUBLIC_KEY);
+    let verifier = session
+        .stage2_verifier()
+        .expect("live bundle must load Stage-2 verifier");
+    assert!(verifier.bundle().head2b.threshold > 0.25);
+
+    let processor = EbpfTelemetryProcessor::new(
+        Arc::new(Mutex::new(TcnEngine::new())),
+        Arc::new(Mutex::new(EventSubscriber::new())),
+    )
+    .with_stage2_verifier(Some(verifier));
+
+    // 1. Slow-periodic benign port-443 polling (`language_server`-style) clearing Head 2B escalation
+    //    bounds (`mean_dt >= 0.10 s`, `mean_cv <= 0.45`) must score below calibrated threshold.
+    let mut ts_ns = 1_000_000_000u64;
+    let mut benign_evaluated = false;
+    for i in 1..=64u64 {
+        let dt_ms = 550 + ((i * 293) % 700);
+        ts_ns += dt_ms * 1_000_000;
+        let ev = EbpfTelemetryEvent {
+            timestamp_ns: ts_ns,
+            pid: 12073,
+            uid: 1000,
+            kind: EbpfEventKind::TcpProbe,
+            family: 2,
+            sport: 51443,
+            dport: 443,
+            payload_bytes: 96 + ((i * 71) % 360) as u32,
+            protocol: 6,
+            is_inbound: false,
+            new_state: 0,
+            src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 20)),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(142, 250, 183, 14)),
+            comm_or_path: "language_server".into(),
+        };
+        let out = processor.process_event(&ev, ts_ns / 1_000_000);
+        if let Some(s2) = out.stage2_flow {
+            benign_evaluated = true;
+            assert!(
+                !s2.detected_malicious,
+                "slow-periodic benign port-443 flow falsely triggered Stage-2 Head 2B: score={:?}, thresh={}",
+                s2.score, s2.threshold
+            );
+        }
+    }
+    assert!(
+        benign_evaluated,
+        "slow-periodic benign flow must reach Head 2B evaluation to prove calibration"
+    );
+
+    // 2. Lockstep low-jitter C2 beacon with late exfil payload on port 443 must remain flagged.
+    let mut c2_ts_ns = 1_000_000_000u64;
+    let mut c2_detected = false;
+    for i in 1..=64u64 {
+        let jitter_ns = (i % 3) * 8_000_000;
+        c2_ts_ns += 595_000_000 + jitter_ns;
+        let ev = EbpfTelemetryEvent {
+            timestamp_ns: c2_ts_ns,
+            pid: 4242,
+            uid: 1000,
+            kind: EbpfEventKind::TcpProbe,
+            family: 2,
+            sport: 52443,
+            dport: 443,
+            payload_bytes: if i > 56 { 1350 } else { 300 },
+            protocol: 6,
+            is_inbound: false,
+            new_state: 0,
+            src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 20)),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77)),
+            comm_or_path: "implant".into(),
+        };
+        let out = processor.process_event(&ev, c2_ts_ns / 1_000_000);
+        if let Some(s2) = out.stage2_flow
+            && s2.detected_malicious
+        {
+            c2_detected = true;
+        }
+    }
+    assert!(
+        c2_detected,
+        "C2 beacon on port 443 must remain detected after benign recalibration"
+    );
 }
 
 fn tempfile_dir(prefix: &str) -> PathBuf {

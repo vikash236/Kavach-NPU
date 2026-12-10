@@ -424,6 +424,69 @@ pub fn build_head2b_dataset() -> Result<Vec<TemporalSample>, String> {
                 is_malicious: true,
                 steps: attack_steps,
             });
+
+            // Benign slow-periodic port-443 polling / LSP telemetry (`language_server`, IDE RPC)
+            // matching runtime `Stage2FlowHistory` features (`row[2]=0.15, row[3]=0.85, row[5]=0.8`).
+            let group_lsp = format!("benign:port443-lsp-poll-{grp_idx}");
+            let mut lsp_steps = [[0.0f32; HEAD2B_STEP_FEATURES]; HEAD2B_SEQ_STEPS];
+            let mut recent_dt_lsp = [0.40f32; 4];
+            for (t, row) in lsp_steps.iter_mut().enumerate() {
+                let phase = ((seed.wrapping_mul(41) + t as u64 * 29) % 100) as f32 / 100.0;
+                let dt_s = 0.25 + phase * 1.45;
+                recent_dt_lsp[t % 4] = dt_s;
+                let mean = recent_dt_lsp.iter().sum::<f32>() / 4.0;
+                let var = recent_dt_lsp
+                    .iter()
+                    .map(|x| (x - mean) * (x - mean))
+                    .sum::<f32>()
+                    / 4.0;
+                let cv = (var.sqrt() / mean.max(1e-4)).clamp(0.14, 0.44);
+                row[0] = (dt_s / 2.0).clamp(0.0, 1.0);
+                row[1] = cv;
+                row[2] = 0.15;
+                row[3] = 0.85;
+                row[4] = 0.05 + (((t * 19 + k * 7) % 45) as f32) / 100.0;
+                row[5] = 0.8;
+            }
+            samples.push(TemporalSample {
+                sample_id: format!("{group_lsp}-{k}"),
+                source_group: group_lsp,
+                split,
+                provenance: SampleProvenance::HostBenignWorkload,
+                is_malicious: false,
+                steps: lsp_steps,
+            });
+
+            // Benign steady HTTP/2 keepalive / background TLS ping flows on port 443.
+            let group_ka = format!("benign:port443-http2-keepalive-{grp_idx}");
+            let mut ka_steps = [[0.0f32; HEAD2B_STEP_FEATURES]; HEAD2B_SEQ_STEPS];
+            let mut recent_dt_ka = [1.20f32; 4];
+            for (t, row) in ka_steps.iter_mut().enumerate() {
+                let wobble = ((seed.wrapping_mul(17) + t as u64 * 23) % 100) as f32 / 100.0;
+                let dt_s = 0.80 + wobble * 1.10;
+                recent_dt_ka[t % 4] = dt_s;
+                let mean = recent_dt_ka.iter().sum::<f32>() / 4.0;
+                let var = recent_dt_ka
+                    .iter()
+                    .map(|x| (x - mean) * (x - mean))
+                    .sum::<f32>()
+                    / 4.0;
+                let cv = (var.sqrt() / mean.max(1e-4)).clamp(0.10, 0.36);
+                row[0] = (dt_s / 2.0).clamp(0.0, 1.0);
+                row[1] = cv;
+                row[2] = 0.15;
+                row[3] = 0.85;
+                row[4] = 0.03 + (((t * 11 + k * 3) % 12) as f32) / 100.0;
+                row[5] = 0.8;
+            }
+            samples.push(TemporalSample {
+                sample_id: format!("{group_ka}-{k}"),
+                source_group: group_ka,
+                split,
+                provenance: SampleProvenance::HostBenignWorkload,
+                is_malicious: false,
+                steps: ka_steps,
+            });
         }
     }
     // Ingest captured host Linux temporal windows (journald + TCP loopback bursts) if present.

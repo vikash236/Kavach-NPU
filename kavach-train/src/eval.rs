@@ -393,13 +393,24 @@ pub fn export_calibrated_weights_bundle() -> Result<Stage2WeightsBundleV1, Strin
     build_stage2_artifacts(false).map(|(_, bundle)| bundle)
 }
 
+/// Retrains and calibrates **Head 2B only**, preserving `base_bundle.head2a` bit-for-bit untouched.
+pub fn export_head2b_preserving_head2a(
+    base_bundle: Stage2WeightsBundleV1,
+) -> Result<(EvaluationReportV1, Stage2WeightsBundleV1), String> {
+    let (report, mut fresh) = build_stage2_artifacts(false)?;
+    fresh.head2a = base_bundle.head2a;
+    fresh.validate()?;
+    Ok((report, fresh))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kavach_core::stage2::{HEAD2B_SEQ_STEPS, HEAD2B_STEP_FEATURES};
 
     #[test]
     fn test_stage2_end_to_end_calibration_and_parity() {
-        let report = run_stage2_evaluation(false).expect("run stage2 eval");
+        let (report, bundle) = build_stage2_artifacts(false).expect("run stage2 eval");
         assert!(report.head2a_fp32_vs_int8_max_diff < 0.08);
         assert!(report.head2b_fp32_vs_int8_max_diff < 0.08);
         assert!(
@@ -417,6 +428,52 @@ mod tests {
             report.head2a_stage2_int8_test
         );
         assert!(report.head2b_stage2_int8_test.recall >= 0.95);
+        assert!(
+            report.head2b_stage2_int8_test.fpr <= 0.02,
+            "Head 2B held-out FPR too high: {:?}",
+            report.head2b_stage2_int8_test
+        );
+        assert!(
+            bundle.head2b.threshold > 0.25,
+            "Head 2B threshold must not collapse to 0.20 floor: {}",
+            bundle.head2b.threshold
+        );
         assert_eq!(report.canonical_report_sha256.len(), 64);
+
+        // Held-out slow-periodic benign port-443 client (like `language_server` keepalive/poll)
+        // must score below Head 2B's calibrated threshold, while a tight C2 beacon clears it.
+        let mut lsp_steps = [[0.0f32; HEAD2B_STEP_FEATURES]; HEAD2B_SEQ_STEPS];
+        for (t, row) in lsp_steps.iter_mut().enumerate() {
+            let phase = ((t * 37) % 100) as f32 / 100.0;
+            row[0] = 0.20 + phase * 0.65;
+            row[1] = 0.18 + phase * 0.22;
+            row[2] = 0.15;
+            row[3] = 0.85;
+            row[4] = 0.06 + ((t * 13) % 30) as f32 / 100.0;
+            row[5] = 0.8;
+        }
+        let (lsp_score, lsp_mal) = bundle.score_temporal_window(&lsp_steps);
+        assert!(
+            !lsp_mal && lsp_score < bundle.head2b.threshold,
+            "slow-periodic benign port-443 flow scored {lsp_score:.4} >= threshold {:.2}",
+            bundle.head2b.threshold
+        );
+
+        let mut c2_steps = [[0.0f32; HEAD2B_STEP_FEATURES]; HEAD2B_SEQ_STEPS];
+        for (t, row) in c2_steps.iter_mut().enumerate() {
+            let jitter = ((t * 17) % 100) as f32 / 100.0;
+            row[0] = 0.30 + (jitter - 0.5) * 0.03;
+            row[1] = 0.02 + jitter * 0.02;
+            row[2] = 0.15;
+            row[3] = 0.85;
+            row[4] = if t >= 56 { 0.9 } else { 0.2 };
+            row[5] = 0.8;
+        }
+        let (c2_score, c2_mal) = bundle.score_temporal_window(&c2_steps);
+        assert!(
+            c2_mal && c2_score >= bundle.head2b.threshold,
+            "C2 beacon scored {c2_score:.4} < threshold {:.2}",
+            bundle.head2b.threshold
+        );
     }
 }
