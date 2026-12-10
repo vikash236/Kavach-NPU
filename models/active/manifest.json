@@ -4,7 +4,7 @@
     "minor": 0
   },
   "bundle_version": "0.1.0-reference",
-  "rollback_generation": 3,
+  "rollback_generation": 4,
   "created_at": "2026-09-23T00:00:00Z",
   "key_id": "reference-model-2026-c",
   "onnx": {
@@ -15,7 +15,7 @@
   },
   "stage2_weights": {
     "file": "kavach_stage2_int8.json",
-    "sha256": "a5e21981d8af3993af75fc04a7a9015768ce2c988a0af9949b6317f629ddd3ec",
+    "sha256": "8fe7f6ddebc0749a9a83be71a34ddfc6f82e1d7231375cb855cd85733c266755",
     "schema_version": "kavach-stage2-weights-v1"
   },
   "tensors": [
@@ -87,6 +87,6 @@
       "max_exclusive": "1.22.0"
     }
   },
-  "evaluation_report_sha256": "5a66ce869d0c6f50dfe07ad839d2b601b5f7dc3de0a287de5cd12eb9d7d023df",
+  "evaluation_report_sha256": "4378fdc460864a541bde09771b2fdf531871443e4d847a6e57cb4edcb97e78ad",
   "sbom_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 }
