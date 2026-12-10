@@ -412,12 +412,16 @@ pub fn run_phase3_lab_daemon(
     let mut builder = Phase3CorpusBuilder::new();
     let mut finished = false;
     let mut dbg = [0u64; 6]; // [total, cidr, tcp, dport_443, sport_443, max_flow]
+    let mut dbg_kinds = [0u64; 4]; // [exec, exit, tcp_any, sock_any]
+    let mut dbg_samples: Vec<String> = Vec::new();
 
     let drain_collectors = |ebpf_srv: &mut EbpfIngestServer,
                             fan_srv: &mut CollectorIngestServer,
                             trk: &mut LabFlowWindowTracker,
                             bld: &mut Phase3CorpusBuilder,
-                            d: &mut [u64; 6]| {
+                            d: &mut [u64; 6],
+                            kinds: &mut [u64; 4],
+                            samples: &mut Vec<String>| {
         for msg in fan_srv.drain_messages(256) {
             if let CollectorMessage::Sample(job) = msg {
                 bld.record_head2a_payload(Path::new(&job.path), &job.payload);
@@ -426,6 +430,27 @@ pub fn run_phase3_lab_daemon(
         for msg in ebpf_srv.drain_messages(512) {
             if let EbpfCollectorMessage::Event(ev) = msg {
                 d[0] += 1;
+                match ev.kind {
+                    kavach_sensors::EbpfEventKind::ProcessExec => kinds[0] += 1,
+                    kavach_sensors::EbpfEventKind::ProcessExit => kinds[1] += 1,
+                    kavach_sensors::EbpfEventKind::TcpProbe => kinds[2] += 1,
+                    kavach_sensors::EbpfEventKind::SockState => kinds[3] += 1,
+                }
+                if samples.len() < 12
+                    && (ev.dport == 443 || ev.sport == 443 || ev.comm_or_path.contains("python"))
+                {
+                    samples.push(format!(
+                        "kind={:?} pid={} fam={} {}:{}->{}:{} comm={}",
+                        ev.kind,
+                        ev.pid,
+                        ev.family,
+                        ev.src_ip,
+                        ev.sport,
+                        ev.dst_ip,
+                        ev.dport,
+                        ev.comm_or_path
+                    ));
+                }
                 if flow_within_ipv4_cidr(ev.src_ip, ev.dst_ip, net_u32, mask_u32) {
                     d[1] += 1;
                     if matches!(ev.kind, kavach_sensors::EbpfEventKind::TcpProbe) {
@@ -459,6 +484,8 @@ pub fn run_phase3_lab_daemon(
             &mut tracker,
             &mut builder,
             &mut dbg,
+            &mut dbg_kinds,
+            &mut dbg_samples,
         );
 
         match ctrl_listener.accept() {
@@ -493,6 +520,8 @@ pub fn run_phase3_lab_daemon(
                             watch_subdir,
                         }) => {
                             dbg = [0u64; 6];
+                            dbg_kinds = [0u64; 4];
+                            dbg_samples.clear();
                             builder
                                 .begin_session(ActiveLabSessionSpec {
                                     session_id,
@@ -514,15 +543,20 @@ pub fn run_phase3_lab_daemon(
                                     &mut tracker,
                                     &mut builder,
                                     &mut dbg,
+                                    &mut dbg_kinds,
+                                    &mut dbg_samples,
                                 );
                                 std::thread::sleep(Duration::from_millis(20));
                             }
                             builder.end_session(&session_id).map(|n| {
                                 if n == 0 {
                                     eprintln!(
-                                        "DEBUG {session_id}: ebpf_total={} cidr={} tcp={} dport_443={} sport_443={} max_flow={}",
-                                        dbg[0], dbg[1], dbg[2], dbg[3], dbg[4], dbg[5]
+                                        "DEBUG {session_id}: ebpf_total={} kinds={:?} cidr={} tcp={} dport_443={} sport_443={} max_flow={}",
+                                        dbg[0], dbg_kinds, dbg[1], dbg[2], dbg[3], dbg[4], dbg[5]
                                     );
+                                    for s in &dbg_samples {
+                                        eprintln!("  SAMPLE: {s}");
+                                    }
                                 }
                                 format!("OK {n}")
                             })

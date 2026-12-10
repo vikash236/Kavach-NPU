@@ -220,13 +220,15 @@ while True:
   rm -rf "$wdir"
 }
 
-for split_idx in 0 1 2; do
-  sp="${SPLITS[$split_idx]}"
-  run_head2a_session "r1_full_encrypt"   "$sp" "true"  "false" "$split_idx"
-  run_head2a_session "r2_sparse_encrypt" "$sp" "true"  "false" "$split_idx"
-  run_head2a_session "r3_slow_sparse"    "$sp" "true"  "false" "$split_idx"
-  run_head2a_session "bio_compressed"    "$sp" "false" "true"  "$split_idx"
-done
+if [[ "${1:-}" != "--head2b-only" ]]; then
+  for split_idx in 0 1 2; do
+    sp="${SPLITS[$split_idx]}"
+    run_head2a_session "r1_full_encrypt"   "$sp" "true"  "false" "$split_idx"
+    run_head2a_session "r2_sparse_encrypt" "$sp" "true"  "false" "$split_idx"
+    run_head2a_session "r3_slow_sparse"    "$sp" "true"  "false" "$split_idx"
+    run_head2a_session "bio_compressed"    "$sp" "false" "true"  "$split_idx"
+  done
+fi
 
 run_head2b_session() {
   local scenario="$1" split="$2" is_mal="$3" idx="$4"
