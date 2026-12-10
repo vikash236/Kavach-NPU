@@ -231,13 +231,20 @@ impl Stage2FlowHistory {
     }
 
     fn should_escalate(&self) -> bool {
-        if self.steps.len() < HEAD2B_SEQ_STEPS {
+        let Some((mean_dt_s, mean_cv)) = self.window_timing_stats() else {
             return false;
+        };
+        mean_dt_s >= HEAD2B_ESCALATE_MIN_MEAN_DT_S && mean_cv <= HEAD2B_ESCALATE_MAX_MEAN_CV
+    }
+
+    fn window_timing_stats(&self) -> Option<(f32, f32)> {
+        if self.steps.len() < HEAD2B_SEQ_STEPS {
+            return None;
         }
         let n = self.steps.len() as f32;
         let mean_dt_s = (self.steps.iter().map(|r| r[0]).sum::<f32>() / n) * 2.0;
         let mean_cv = self.steps.iter().map(|r| r[1]).sum::<f32>() / n;
-        mean_dt_s >= HEAD2B_ESCALATE_MIN_MEAN_DT_S && mean_cv <= HEAD2B_ESCALATE_MAX_MEAN_CV
+        Some((mean_dt_s, mean_cv))
     }
 
     fn as_window(&self) -> Option<[[f32; HEAD2B_STEP_FEATURES]; HEAD2B_SEQ_STEPS]> {
@@ -249,6 +256,52 @@ impl Stage2FlowHistory {
             *dst = src;
         }
         Some(out)
+    }
+}
+
+/// Sanitized 64-step temporal window produced by `LabFlowWindowTracker` using production `Stage2FlowHistory`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LabFlowWindow {
+    pub flow_key: FlowKey,
+    pub steps: [[f32; HEAD2B_STEP_FEATURES]; HEAD2B_SEQ_STEPS],
+    pub mean_dt_s: f32,
+    pub mean_cv: f32,
+    pub would_escalate: bool,
+}
+
+/// Public wrapper over `Stage2FlowTracker` for bit-exact Phase-3 lab feature extraction without duplicating logic.
+pub struct LabFlowWindowTracker {
+    inner: Stage2FlowTracker,
+}
+
+impl Default for LabFlowWindowTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LabFlowWindowTracker {
+    pub fn new() -> Self {
+        Self {
+            inner: Stage2FlowTracker::new(),
+        }
+    }
+
+    /// Feeds one `TcpProbe` event and emits a window at step 64 and every 16 packets thereafter.
+    pub fn push_tcp_event(&mut self, ev: &EbpfTelemetryEvent) -> Option<LabFlowWindow> {
+        if !matches!(ev.kind, EbpfEventKind::TcpProbe)
+            || (ev.family != AF_INET && ev.family != AF_INET6)
+        {
+            return None;
+        }
+        let key = FlowKey::new(
+            ev.src_ip,
+            ev.sport,
+            ev.dst_ip,
+            ev.dport,
+            ev.protocol.min(255) as u8,
+        );
+        self.inner.record_lab_window(key, ev)
     }
 }
 
@@ -265,12 +318,8 @@ impl Stage2FlowTracker {
         }
     }
 
-    fn record_and_window(
-        &mut self,
-        key: FlowKey,
-        ev: &EbpfTelemetryEvent,
-    ) -> Option<[[f32; HEAD2B_STEP_FEATURES]; HEAD2B_SEQ_STEPS]> {
-        if !self.flows.contains_key(&key) {
+    fn ensure_entry(&mut self, key: &FlowKey) -> Option<&mut Stage2FlowHistory> {
+        if !self.flows.contains_key(key) {
             if self.flows.len() >= MAX_TRACKED_STAGE2_FLOWS
                 && let Some(evict) = self.order.pop_front()
             {
@@ -287,7 +336,38 @@ impl Stage2FlowTracker {
                 },
             );
         }
-        let entry = self.flows.get_mut(&key)?;
+        self.flows.get_mut(key)
+    }
+
+    fn record_lab_window(
+        &mut self,
+        key: FlowKey,
+        ev: &EbpfTelemetryEvent,
+    ) -> Option<LabFlowWindow> {
+        let entry = self.ensure_entry(&key)?;
+        entry.push_packet(ev);
+        if entry.total_seen >= HEAD2B_SEQ_STEPS as u64 && (entry.total_seen % 16) == 0 {
+            let steps = entry.as_window()?;
+            let (mean_dt_s, mean_cv) = entry.window_timing_stats()?;
+            let would_escalate = entry.should_escalate();
+            Some(LabFlowWindow {
+                flow_key: key,
+                steps,
+                mean_dt_s,
+                mean_cv,
+                would_escalate,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn record_and_window(
+        &mut self,
+        key: FlowKey,
+        ev: &EbpfTelemetryEvent,
+    ) -> Option<[[f32; HEAD2B_STEP_FEATURES]; HEAD2B_SEQ_STEPS]> {
+        let entry = self.ensure_entry(&key)?;
         entry.push_packet(ev);
         if entry.total_seen >= HEAD2B_SEQ_STEPS as u64
             && (entry.total_seen % 16) == 0

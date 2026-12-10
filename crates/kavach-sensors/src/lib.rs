@@ -38,8 +38,8 @@ pub use linux_alerts::{
 pub use linux_ebpf::{
     DEFAULT_EBPF_OBJECT_PATH, EBPF_EVENT_WIRE_SIZE, EbpfCollectorClient, EbpfCollectorMessage,
     EbpfEventKind, EbpfIngestServer, EbpfInitError, EbpfProcessOutcome, EbpfTelemetryEvent,
-    EbpfTelemetryProcessor, LiveEbpfCollector, decode_ebpf_event, default_ebpf_socket_path,
-    is_suspicious_exec_path,
+    EbpfTelemetryProcessor, LabFlowWindow, LabFlowWindowTracker, LiveEbpfCollector,
+    decode_ebpf_event, default_ebpf_socket_path, is_suspicious_exec_path,
 };
 #[cfg(target_os = "linux")]
 pub use linux_fanotify::{

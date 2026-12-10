@@ -452,7 +452,7 @@ pub fn build_head2b_dataset() -> Result<Vec<TemporalSample>, String> {
                 sample_id: format!("{group_lsp}-{k}"),
                 source_group: group_lsp,
                 split,
-                provenance: SampleProvenance::HostBenignWorkload,
+                provenance: SampleProvenance::ControlledSyntheticBenign,
                 is_malicious: false,
                 steps: lsp_steps,
             });
@@ -483,7 +483,7 @@ pub fn build_head2b_dataset() -> Result<Vec<TemporalSample>, String> {
                 sample_id: format!("{group_ka}-{k}"),
                 source_group: group_ka,
                 split,
-                provenance: SampleProvenance::HostBenignWorkload,
+                provenance: SampleProvenance::ControlledSyntheticBenign,
                 is_malicious: false,
                 steps: ka_steps,
             });

@@ -5,6 +5,7 @@ pub mod dataset;
 pub mod eval;
 pub mod features;
 pub mod model;
+pub mod phase3_lab;
 pub mod trainer;
 
 /// Identifies a versioned dataset manifest accepted by the future training pipeline under ADR 001.

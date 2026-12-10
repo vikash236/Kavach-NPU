@@ -91,6 +91,68 @@ fn main() {
         }
     }
 
+    if args.get(1).map(String::as_str) == Some("capture-phase3-lab") {
+        #[cfg(target_os = "linux")]
+        {
+            let ebpf_sock = args
+                .windows(2)
+                .find(|w| w[0] == "--ebpf-sock")
+                .map(|w| PathBuf::from(&w[1]))
+                .unwrap_or_else(|| PathBuf::from("/tmp/kavach-phase3/ebpf.sock"));
+            let fanotify_sock = args
+                .windows(2)
+                .find(|w| w[0] == "--fanotify-sock")
+                .map(|w| PathBuf::from(&w[1]))
+                .unwrap_or_else(|| PathBuf::from("/tmp/kavach-phase3/fanotify.sock"));
+            let control_sock = args
+                .windows(2)
+                .find(|w| w[0] == "--control-sock")
+                .map(|w| PathBuf::from(&w[1]))
+                .unwrap_or_else(|| PathBuf::from("/tmp/kavach-phase3/ctrl.sock"));
+            let subnet = args
+                .windows(2)
+                .find(|w| w[0] == "--subnet")
+                .map(|w| w[1].clone())
+                .unwrap_or_else(|| "172.30.0.0/24".to_string());
+            let out_path = args
+                .windows(2)
+                .find(|w| w[0] == "--out")
+                .map(|w| PathBuf::from(&w[1]))
+                .unwrap_or_else(|| {
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("datasets/phase3-lab-traces-v1.json")
+                });
+            match kavach_train::phase3_lab::run_phase3_lab_daemon(
+                &ebpf_sock,
+                &fanotify_sock,
+                &control_sock,
+                &subnet,
+                &out_path,
+            ) {
+                Ok(corpus) => {
+                    println!(
+                        "Captured Phase 3A lab corpus -> {} (sessions={}, head2a={}, head2b={}, sha256={})",
+                        out_path.display(),
+                        corpus.sessions.len(),
+                        corpus.head2a_samples.len(),
+                        corpus.head2b_samples.len(),
+                        &corpus.payload_sha256[..16]
+                    );
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("capture-phase3-lab error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            eprintln!("capture-phase3-lab is Linux-only.");
+            std::process::exit(1);
+        }
+    }
+
     let json_mode = args.iter().any(|a| a == "--json");
     let heavy_probe = args.iter().any(|a| a == "--heavy");
 
