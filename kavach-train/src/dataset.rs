@@ -2,13 +2,14 @@
 
 use crate::capture::CapturedHostTelemetryV1;
 use crate::features::{HEAD2A_FEATURE_DIM, extract_head2a_features};
+use crate::phase3_lab::Phase3LabCorpusV1;
 use kavach_tripwire::entropy::shannon_entropy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Block size in bytes consumed by Head 2A (matches Tripwire 4 KiB pages).
 pub const HEAD2A_BLOCK_BYTES: usize = 4096;
@@ -111,14 +112,20 @@ pub struct DatasetManifestV1 {
     pub manifest_sha256: String,
 }
 
-fn default_captured_telemetry_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("datasets/host-telemetry-v1.json")
+fn load_json_dataset_if_present<T: serde::de::DeserializeOwned>(filename: &str) -> Option<T> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("datasets")
+        .join(filename);
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<T>(&raw).ok()
 }
 
 fn load_captured_telemetry_if_present() -> Option<CapturedHostTelemetryV1> {
-    let path = default_captured_telemetry_path();
-    let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str::<CapturedHostTelemetryV1>(&raw).ok()
+    load_json_dataset_if_present("host-telemetry-v1.json")
+}
+
+pub(crate) fn load_phase3_lab_corpus_if_present() -> Option<Phase3LabCorpusV1> {
+    load_json_dataset_if_present("phase3-lab-traces-v1.json")
 }
 
 /// Validates that no `source_group` appears in more than one split (prevents train/test leakage).
@@ -319,6 +326,32 @@ pub fn build_head2a_dataset() -> Result<(Vec<ByteSample>, DatasetManifestV1), St
         }
     }
 
+    // Ingest Phase 3A isolated real fanotify captures (`datasets/phase3-lab-traces-v1.json`)
+    // covering full/sparse/slow encryption and real gzip archives keyed by session_id.
+    if let Some(phase3) = load_phase3_lab_corpus_if_present() {
+        for s in phase3.head2a_samples {
+            if s.features.len() == HEAD2A_FEATURE_DIM {
+                let mut arr = [0.0f32; HEAD2A_FEATURE_DIM];
+                arr.copy_from_slice(&s.features);
+                samples.push(ByteSample {
+                    sample_id: s.sample_id,
+                    source_group: s.session_id,
+                    split: s.split,
+                    provenance: if s.is_malicious {
+                        SampleProvenance::ControlledSyntheticAttack
+                    } else {
+                        SampleProvenance::HostBenignWorkload
+                    },
+                    is_malicious: s.is_malicious,
+                    is_benign_high_entropy: s.is_benign_high_entropy,
+                    bytes: Vec::new(),
+                    raw_shannon_entropy: s.raw_shannon_entropy,
+                    precomputed_features: Some(arr),
+                });
+            }
+        }
+    }
+
     // Add structured pseudo-compressed benign archive groups across all 3 splits to ensure strong
     // benign high-entropy representation even when /usr/share/man/*.gz differs across distros.
     for grp_idx in 0..6 {
@@ -501,6 +534,28 @@ pub fn build_head2b_dataset() -> Result<Vec<TemporalSample>, String> {
                     split: s.split,
                     provenance: SampleProvenance::HostBenignWorkload,
                     is_malicious: false,
+                    steps,
+                });
+            }
+        }
+    }
+    // Ingest Phase 3A isolated `raw_tp/tcp_probe` captures (`datasets/phase3-lab-traces-v1.json`)
+    // covering real C1/C2/C3 sockets and B-NET HTTP/2 keepalive, LSP poll, and TLS bursts.
+    if let Some(phase3) = load_phase3_lab_corpus_if_present() {
+        for s in phase3.head2b_samples {
+            if s.steps.len() == HEAD2B_SEQ_STEPS {
+                let mut steps = [[0.0f32; HEAD2B_STEP_FEATURES]; HEAD2B_SEQ_STEPS];
+                steps.copy_from_slice(&s.steps);
+                samples.push(TemporalSample {
+                    sample_id: s.sample_id,
+                    source_group: s.session_id,
+                    split: s.split,
+                    provenance: if s.is_malicious {
+                        SampleProvenance::ControlledSyntheticAttack
+                    } else {
+                        SampleProvenance::HostBenignWorkload
+                    },
+                    is_malicious: s.is_malicious,
                     steps,
                 });
             }

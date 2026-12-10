@@ -227,9 +227,9 @@ pub fn build_stage2_artifacts(
         &h2a_tr_x,
         &h2a_tr_y,
         TrainConfig {
-            epochs: 220,
-            learning_rate: 0.10,
-            weight_decay: 5e-4,
+            epochs: 480,
+            learning_rate: 0.20,
+            weight_decay: 1e-4,
         },
     )?;
     let h2a_val_scores: Vec<(f32, bool)> = h2a_val_x
@@ -276,8 +276,8 @@ pub fn build_stage2_artifacts(
         &h2b_tr_x,
         &h2b_tr_y,
         TrainConfig {
-            epochs: 75,
-            learning_rate: 0.03,
+            epochs: 120,
+            learning_rate: 0.04,
             weight_decay: 1e-4,
         },
     )?;
@@ -475,5 +475,35 @@ mod tests {
             "C2 beacon scored {c2_score:.4} < threshold {:.2}",
             bundle.head2b.threshold
         );
+
+        // Verify held-out DataSplit::Test separation on real captured Phase 3A traces.
+        if let Some(phase3) = crate::dataset::load_phase3_lab_corpus_if_present() {
+            for s in phase3
+                .head2a_samples
+                .iter()
+                .filter(|s| s.split == DataSplit::Test)
+            {
+                let (sc, mal) = bundle.head2a.predict_and_classify(&s.features);
+                assert_eq!(
+                    mal, s.is_malicious,
+                    "Phase 3A held-out Head 2A mismatch on {} ({}): score={sc:.4}, thresh={:.2}",
+                    s.sample_id, s.scenario, bundle.head2a.threshold
+                );
+            }
+            for s in phase3
+                .head2b_samples
+                .iter()
+                .filter(|s| s.split == DataSplit::Test)
+            {
+                let mut steps = [[0.0f32; HEAD2B_STEP_FEATURES]; HEAD2B_SEQ_STEPS];
+                steps.copy_from_slice(&s.steps);
+                let (sc, mal) = bundle.score_temporal_window(&steps);
+                assert_eq!(
+                    mal, s.is_malicious,
+                    "Phase 3A held-out Head 2B mismatch on {} ({}): score={sc:.4}, thresh={:.2}",
+                    s.sample_id, s.scenario, bundle.head2b.threshold
+                );
+            }
+        }
     }
 }

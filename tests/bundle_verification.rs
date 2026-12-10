@@ -10,12 +10,12 @@ fn test_live_active_bundle_verification() {
     let bundle_path = PathBuf::from("models/active");
     let vk = pinned_reference_verifying_key();
     let (manifest, stage2) =
-        kavach_core::manifest::verify_bundle_dir_with_stage2(&bundle_path, &vk, 3)
+        kavach_core::manifest::verify_bundle_dir_with_stage2(&bundle_path, &vk, 4)
             .expect("bundle must verify");
 
     assert_eq!(manifest.bundle_version, "0.1.0-reference");
     assert_eq!(manifest.key_id, "reference-model-2026-c");
-    assert_eq!(manifest.rollback_generation, 3);
+    assert_eq!(manifest.rollback_generation, 4);
     assert_eq!(manifest.onnx.opset, 21);
     assert_eq!(manifest.onnx.quantization, "int8_qdq");
     assert_eq!(manifest.tensors.len(), 6);
@@ -113,13 +113,13 @@ fn test_rollback_rejection_degrades_gracefully() {
     copy_dir("models/active", &tmp_dir);
 
     let vk = pinned_reference_verifying_key();
-    // Bundle generation is 3; require 42
+    // Bundle generation is 4; require 42
     let err = verify_bundle_dir(&tmp_dir, &vk, 42).unwrap_err();
     assert!(matches!(
         err,
         DegradedReason::RollbackRejected {
             minimum: 42,
-            actual: 3
+            actual: 4
         }
     ));
 
@@ -225,6 +225,41 @@ fn test_live_active_bundle_head2b_slow_periodic_port443_benign_vs_c2() {
     assert!(
         c2_detected,
         "C2 beacon on port 443 must remain detected after benign recalibration"
+    );
+}
+
+#[test]
+fn test_live_active_bundle_head2a_one_to_three_sparse_stripe() {
+    let config = KavachConfig::safe_defaults();
+    let session = NpuSession::from_config(&config, &PINNED_REFERENCE_PUBLIC_KEY);
+    let verifier = session
+        .stage2_verifier()
+        .expect("live bundle must load Stage-2 verifier");
+
+    // Construct a 16 KiB payload with 1:3 (25% pseudo-random, 75% structured plaintext) blocks
+    // matching Phase 3A's evasion-evading sparse stripe profile (whole-file H < 7.95).
+    let mut payload = Vec::with_capacity(16_384);
+    let mut state = 0x9E37_79B9u32;
+    for _ in 0..4096 {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        payload.push((state >> 16) as u8);
+    }
+    let plain = b"Project architecture budget invoice report status table \n"
+        .iter()
+        .copied()
+        .cycle()
+        .take(12_288);
+    payload.extend(plain);
+
+    let eval = verifier.evaluate_file_write(&payload, 1_000);
+    assert!(
+        eval.escalated,
+        "1:3 sparse payload must escalate into Head 2A"
+    );
+    assert!(
+        eval.detected_malicious,
+        "recalibrated Head 2A must detect 1:3 25%-stripe writes: score={:?}, thresh={}",
+        eval.score, eval.threshold
     );
 }
 
