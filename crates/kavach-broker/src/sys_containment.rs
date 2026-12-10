@@ -8,19 +8,12 @@ use std::path::PathBuf;
 
 /// Parses field 22 (`starttime` ticks) from `/proc/<pid>/stat`, safely handling `comm` parens.
 pub fn parse_proc_starttime(raw: &str) -> Option<u64> {
-    let rparen = raw.rfind(')')?;
-    let after_comm = raw.get(rparen + 1..)?.trim_start();
-    after_comm
-        .split_whitespace()
-        .nth(19)
-        .and_then(|tok| tok.parse::<u64>().ok())
+    kavach_core::parse_linux_proc_starttime(raw)
 }
 
 /// Reads live `starttime` ticks for `pid` from `/proc/<pid>/stat`.
 pub fn read_proc_starttime(pid: u32) -> Result<u64, String> {
-    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .map_err(|e| format!("failed reading /proc/{pid}/stat: {e}"))?;
-    parse_proc_starttime(&raw).ok_or_else(|| format!("malformed /proc/{pid}/stat starttime field"))
+    kavach_core::read_linux_proc_starttime(pid)
 }
 
 /// Reads the cgroup v2 unified slice path for `pid` from `/proc/<pid>/cgroup`.

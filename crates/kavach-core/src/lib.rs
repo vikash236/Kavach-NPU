@@ -45,9 +45,12 @@ pub use tensor::{
     quantize_f32_to_i8,
 };
 pub use wire::{MAX_EXPIRY_WINDOW_MS, SUPPORTED_PROTOCOL_MAJOR, VERDICT_WIRE_SIZE, WireError};
+#[cfg(target_os = "linux")]
+pub use wire_v2::read_linux_proc_starttime;
 pub use wire_v2::{
     MAX_NETWORK_TTL_SECONDS, NetworkQuarantineSpec, PlatformKind, SUPPORTED_PROTOCOL_V2_MAJOR,
-    VERDICT_V2_WIRE_SIZE, VerdictV2, VerdictV2Action, WireV2Error,
+    VERDICT_V2_WIRE_SIZE, VerdictV2, VerdictV2Action, WireV2Error, decode_sha256_hex,
+    is_protected_quarantine_ip, parse_linux_proc_starttime,
 };
 
 /// A requested response, evaluated by the privileged broker under ADR 002 and ADR 003.

@@ -146,13 +146,7 @@ impl WorkloadSuppressionPolicy {
 
 /// Parses field 22 (`starttime` ticks) from `/proc/<pid>/stat`, safely handling `comm` with spaces/parens.
 pub fn parse_proc_stat_starttime(raw: &str) -> Option<u64> {
-    let rparen = raw.rfind(')')?;
-    let after_comm = raw.get(rparen + 1..)?.trim_start();
-    // After ') ', fields start at field 3 (state); field 22 is index 19 (0-based).
-    after_comm
-        .split_whitespace()
-        .nth(19)
-        .and_then(|tok| tok.parse::<u64>().ok())
+    kavach_core::parse_linux_proc_starttime(raw)
 }
 
 /// Parses the primary cgroup v2 path from `/proc/<pid>/cgroup` (line `0::<path>`).
@@ -278,6 +272,7 @@ pub struct TripwireSampleOutcome {
     pub file_id: FileIdentityKey,
     pub path: String,
     pub pid: u32,
+    pub start_ticks: Option<u64>,
     pub burst: Option<ProcessBurstEvaluation>,
     pub stage2: Option<Stage2FileEvaluation>,
     pub suppressed_by: Option<WorkloadSuppressionRule>,
@@ -323,6 +318,7 @@ impl FanotifyTripwireEvaluator {
                 file_id: job.file_id,
                 path: job.path,
                 pid: job.pid,
+                start_ticks: job.start_ticks,
                 burst: None,
                 stage2: None,
                 suppressed_by: Some(rule),
@@ -354,6 +350,7 @@ impl FanotifyTripwireEvaluator {
             file_id: job.file_id,
             path: job.path,
             pid: job.pid,
+            start_ticks: job.start_ticks,
             burst,
             stage2,
             suppressed_by: None,

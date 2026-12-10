@@ -12,6 +12,9 @@ pub const SERVICE_NAME: &str = "KavachNpuSentinel";
 pub const SERVICE_DISPLAY_NAME: &str = "Kavach-NPU (कवच) Hardware-Enforced EDR Sentinel";
 pub const SERVICE_DESCRIPTION: &str = "Hardware-accelerated Zero-Trust EDR utilizing AMD XDNA NPU for real-time ransomware, C2, and cross-boundary threat containment.";
 
+/// Bounded drill TTL (seconds) for opt-in Phase 4 broker suspend and quarantine defaults.
+pub const DEFAULT_DRILL_TTL_SECONDS: u32 = 30;
+
 /// Global shutdown signal accessed by the service control handler.
 pub static SERVICE_RUNNING: AtomicBool = AtomicBool::new(true);
 
@@ -216,6 +219,16 @@ pub mod manager {
         ))
     }
 
+    pub fn install_service_with_options(
+        binary_path: Option<&str>,
+        _broker_binary_path: Option<&str>,
+        _with_broker: bool,
+        _suspend_ttl_secs: u32,
+        _quarantine_ttl_secs: u32,
+    ) -> Result<String, String> {
+        install_service(binary_path)
+    }
+
     /// Uninstalls and removes the Kavach-NPU Sentinel Windows Service.
     pub fn uninstall_service() -> Result<String, String> {
         // Stop the service first if running
@@ -312,10 +325,13 @@ pub mod linux_service {
     pub const BROKER_SOCKET_UNIT: &str = "kavach-broker.socket";
     pub const BROKER_SERVICE_UNIT: &str = "kavach-broker.service";
     pub const DEFAULT_BIN_INSTALL_PATH: &str = "/usr/local/bin/kavach-npu";
+    pub const DEFAULT_BROKER_BIN_INSTALL_PATH: &str = "/usr/local/bin/kavach-broker";
     pub const DEFAULT_INSTALL_LIB_DIR: &str = "/usr/local/lib/kavach";
     pub const DEFAULT_EBPF_INSTALL_OBJ: &str = "/usr/local/lib/kavach/kavach_probes.bpf.o";
     pub const DEFAULT_EBPF_SRC_OBJ: &str = "kavach-ebpf/target/kavach_probes.bpf.o";
     pub const DEFAULT_ACTIVE_MODELS_DIR: &str = "models/active";
+    pub const DEFAULT_BROKER_SOCKET_PATH: &str = "/run/kavach/broker.sock";
+    pub const DEFAULT_DRILL_TTL_SECONDS: u32 = super::DEFAULT_DRILL_TTL_SECONDS;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct LinuxUnitSpec {
@@ -326,6 +342,21 @@ pub mod linux_service {
 
     /// Generates the 4 hardened split `systemd` units for Linux Observer Mode.
     pub fn render_systemd_units(bin_path: &Path, ebpf_obj_path: &Path) -> Vec<LinuxUnitSpec> {
+        render_systemd_units_with_broker_opts(
+            bin_path,
+            ebpf_obj_path,
+            None,
+            DEFAULT_DRILL_TTL_SECONDS,
+        )
+    }
+
+    /// Generates split `systemd` units, wiring opt-in Protocol v2 `--broker-socket` ONLY when requested.
+    pub fn render_systemd_units_with_broker_opts(
+        bin_path: &Path,
+        ebpf_obj_path: &Path,
+        broker_socket_path: Option<&str>,
+        quarantine_ttl_secs: u32,
+    ) -> Vec<LinuxUnitSpec> {
         let bin = bin_path.display();
         let ebpf_obj = ebpf_obj_path.display();
         let work_dir = ebpf_obj_path
@@ -333,12 +364,24 @@ pub mod linux_service {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new(DEFAULT_INSTALL_LIB_DIR))
             .display();
+        let observer_after = match broker_socket_path {
+            Some(_) => "systemd-journald.service kavach-broker.socket",
+            None => "systemd-journald.service",
+        };
+        let observer_exec = match broker_socket_path {
+            Some(sock) => {
+                format!(
+                    "{bin} service run --broker-socket {sock} --quarantine-ttl-secs {quarantine_ttl_secs}"
+                )
+            }
+            None => format!("{bin} service run"),
+        };
 
         let observer = format!(
             r#"[Unit]
 Description=Kavach-NPU Linux Observer Sentinel (Unprivileged Detector)
-After=systemd-journald.service
-Wants=systemd-journald.service
+After={observer_after}
+Wants={observer_after}
 
 [Service]
 Type=simple
@@ -354,7 +397,7 @@ Environment=KAVACH_OBSERVER_SOCKET=/run/kavach/observer.sock
 Environment=KAVACH_ALERT_SOCKET=/run/kavach/alerts.sock
 Environment=KAVACH_FANOTIFY_SOCKET=/run/kavach/fanotify.sock
 Environment=KAVACH_EBPF_SOCKET=/run/kavach/ebpf.sock
-ExecStart={bin} service run
+ExecStart={observer_exec}
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=10s
@@ -494,7 +537,16 @@ WantedBy=graphical-session.target
 
     /// Generates opt-in Phase 4 `kavach-broker.socket` and `kavach-broker.service` units.
     pub fn render_broker_systemd_units(broker_bin_path: &Path) -> Vec<LinuxUnitSpec> {
+        render_broker_systemd_units_with_ttl(broker_bin_path, DEFAULT_DRILL_TTL_SECONDS)
+    }
+
+    /// Generates opt-in Phase 4 `kavach-broker.socket` and `kavach-broker.service` units with explicit suspend TTL.
+    pub fn render_broker_systemd_units_with_ttl(
+        broker_bin_path: &Path,
+        suspend_ttl_secs: u32,
+    ) -> Vec<LinuxUnitSpec> {
         let bin = broker_bin_path.display();
+        let lib_dir = DEFAULT_INSTALL_LIB_DIR;
         let socket_unit = r#"[Unit]
 Description=Kavach-NPU Privileged Broker Socket Activation
 
@@ -519,7 +571,8 @@ After=kavach-broker.socket
 
 [Service]
 Type=simple
-ExecStart={bin} --socket /run/kavach/broker.sock --allow-user kavach
+WorkingDirectory={lib_dir}
+ExecStart={bin} --socket /run/kavach/broker.sock --allow-user kavach --suspend-ttl-secs {suspend_ttl_secs}
 ExecStopPost=-/usr/sbin/nft delete table inet kavach
 Restart=on-failure
 RestartSec=5s
@@ -562,9 +615,12 @@ WantedBy=multi-user.target
 #[cfg(target_os = "linux")]
 pub mod manager {
     use super::linux_service::{
-        DEFAULT_ACTIVE_MODELS_DIR, DEFAULT_BIN_INSTALL_PATH, DEFAULT_EBPF_INSTALL_OBJ,
-        DEFAULT_EBPF_SRC_OBJ, DEFAULT_INSTALL_LIB_DIR, EBPF_UNIT, FANOTIFY_UNIT, OBSERVER_UNIT,
-        render_broker_systemd_units, render_systemd_units,
+        BROKER_SERVICE_UNIT, BROKER_SOCKET_UNIT, DEFAULT_ACTIVE_MODELS_DIR,
+        DEFAULT_BIN_INSTALL_PATH, DEFAULT_BROKER_BIN_INSTALL_PATH, DEFAULT_BROKER_SOCKET_PATH,
+        DEFAULT_DRILL_TTL_SECONDS, DEFAULT_EBPF_INSTALL_OBJ, DEFAULT_EBPF_SRC_OBJ,
+        DEFAULT_INSTALL_LIB_DIR, EBPF_UNIT, FANOTIFY_UNIT, OBSERVER_UNIT,
+        render_broker_systemd_units, render_broker_systemd_units_with_ttl,
+        render_systemd_units_with_broker_opts,
     };
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
@@ -631,6 +687,28 @@ pub mod manager {
         }
     }
 
+    fn copy_executable_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+        if !src.is_file() {
+            return Err(format!("binary missing at {}", src.display()));
+        }
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("mkdir {} failed: {e}", parent.display()))?;
+        }
+        // Staging via temp sibling + rename avoids ETXTBSY when upgrading a running service.
+        let tmp = dst.with_extension("tmp");
+        std::fs::copy(src, &tmp)
+            .map_err(|e| format!("copy {} -> {} failed: {e}", src.display(), tmp.display()))?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod {} failed: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, dst).map_err(|e| format!("install {} failed: {e}", dst.display()))?;
+        Ok(())
+    }
+
+    pub(crate) fn stage_broker_binary(src_broker: &Path, dst_broker: &Path) -> Result<(), String> {
+        copy_executable_atomic(src_broker, dst_broker)
+    }
+
     pub(crate) fn stage_install_artifacts(
         src_bin: &Path,
         src_ebpf_obj: &Path,
@@ -656,10 +734,6 @@ pub mod manager {
             ));
         }
 
-        if let Some(bin_parent) = dst_bin.parent() {
-            std::fs::create_dir_all(bin_parent)
-                .map_err(|e| format!("mkdir {} failed: {e}", bin_parent.display()))?;
-        }
         let dst_models_parent = dst_lib_dir.join("models");
         let dst_models_dir = dst_models_parent.join("active");
         std::fs::create_dir_all(&dst_models_dir)
@@ -673,19 +747,7 @@ pub mod manager {
                 .map_err(|e| format!("chmod {} failed: {e}", dir.display()))?;
         }
 
-        // Copy binary (staging via temp sibling + rename avoids ETXTBSY if upgrading).
-        let tmp_bin = dst_bin.with_extension("tmp");
-        std::fs::copy(src_bin, &tmp_bin).map_err(|e| {
-            format!(
-                "copy {} -> {} failed: {e}",
-                src_bin.display(),
-                tmp_bin.display()
-            )
-        })?;
-        std::fs::set_permissions(&tmp_bin, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("chmod {} failed: {e}", tmp_bin.display()))?;
-        std::fs::rename(&tmp_bin, dst_bin)
-            .map_err(|e| format!("install {} failed: {e}", dst_bin.display()))?;
+        copy_executable_atomic(src_bin, dst_bin)?;
 
         let dst_ebpf = dst_lib_dir.join("kavach_probes.bpf.o");
         std::fs::copy(src_ebpf_obj, &dst_ebpf).map_err(|e| {
@@ -730,12 +792,17 @@ pub mod manager {
             None => std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?,
         };
         let obj = PathBuf::from(ebpf_obj_path.unwrap_or(DEFAULT_EBPF_INSTALL_OBJ));
-        let mut units = render_systemd_units(&exe, &obj);
+        let mut units = render_systemd_units_with_broker_opts(
+            &exe,
+            &obj,
+            with_broker.then_some(DEFAULT_BROKER_SOCKET_PATH),
+            DEFAULT_DRILL_TTL_SECONDS,
+        );
         if with_broker {
             let broker_bin = exe
                 .parent()
                 .map(|dir| dir.join("kavach-broker"))
-                .unwrap_or_else(|| PathBuf::from("/usr/local/bin/kavach-broker"));
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_BROKER_BIN_INSTALL_PATH));
             units.extend(render_broker_systemd_units(&broker_bin));
         }
 
@@ -768,12 +835,42 @@ pub mod manager {
     }
 
     pub fn install_service(binary_path: Option<&str>) -> Result<String, String> {
+        install_service_with_options(
+            binary_path,
+            None,
+            false,
+            DEFAULT_DRILL_TTL_SECONDS,
+            DEFAULT_DRILL_TTL_SECONDS,
+        )
+    }
+
+    pub fn install_service_with_options(
+        binary_path: Option<&str>,
+        broker_binary_path: Option<&str>,
+        with_broker: bool,
+        suspend_ttl_secs: u32,
+        quarantine_ttl_secs: u32,
+    ) -> Result<String, String> {
         ensure_kavach_user()?;
         let src_exe = match binary_path {
             Some(p) => PathBuf::from(p),
             None => std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?,
         };
+        let src_broker = broker_binary_path.map(PathBuf::from).unwrap_or_else(|| {
+            src_exe
+                .parent()
+                .map(|dir| dir.join("kavach-broker"))
+                .unwrap_or_else(|| PathBuf::from("kavach-broker"))
+        });
+        if with_broker && !src_broker.is_file() {
+            return Err(format!(
+                "kavach-broker binary missing at {} (build with `cargo build --release -p kavach-broker --features active-containment`)",
+                src_broker.display()
+            ));
+        }
+
         let dst_bin = Path::new(DEFAULT_BIN_INSTALL_PATH);
+        let dst_broker_bin = Path::new(DEFAULT_BROKER_BIN_INSTALL_PATH);
         let dst_lib_dir = Path::new(DEFAULT_INSTALL_LIB_DIR);
         stage_install_artifacts(
             &src_exe,
@@ -782,8 +879,34 @@ pub mod manager {
             dst_bin,
             dst_lib_dir,
         )?;
+        if with_broker {
+            stage_broker_binary(&src_broker, dst_broker_bin)?;
+        }
 
-        let units = render_systemd_units(dst_bin, Path::new(DEFAULT_EBPF_INSTALL_OBJ));
+        let mut units = render_systemd_units_with_broker_opts(
+            dst_bin,
+            Path::new(DEFAULT_EBPF_INSTALL_OBJ),
+            with_broker.then_some(DEFAULT_BROKER_SOCKET_PATH),
+            quarantine_ttl_secs,
+        );
+        if with_broker {
+            units.extend(render_broker_systemd_units_with_ttl(
+                dst_broker_bin,
+                suspend_ttl_secs,
+            ));
+        } else {
+            let _ = run_systemctl(&["stop", BROKER_SERVICE_UNIT, BROKER_SOCKET_UNIT]);
+            let _ = run_systemctl(&["disable", BROKER_SERVICE_UNIT, BROKER_SOCKET_UNIT]);
+            for stale in [
+                Path::new(SYSTEM_UNIT_DIR).join(BROKER_SERVICE_UNIT),
+                Path::new(SYSTEM_UNIT_DIR).join(BROKER_SOCKET_UNIT),
+                dst_broker_bin.to_path_buf(),
+            ] {
+                if stale.exists() {
+                    let _ = std::fs::remove_file(stale);
+                }
+            }
+        }
         for unit in units {
             let dir = if unit.is_user_unit {
                 USER_UNIT_DIR
@@ -796,18 +919,45 @@ pub mod manager {
                 .map_err(|e| format!("write {} failed: {e}", target.display()))?;
         }
         run_systemctl(&["daemon-reload"])?;
-        run_systemctl(&["enable", OBSERVER_UNIT, FANOTIFY_UNIT, EBPF_UNIT])?;
-        Ok(format!(
-            "Staged {bin}, {lib}/kavach_probes.bpf.o, {lib}/models/active/ and enabled ({OBSERVER_UNIT}, {FANOTIFY_UNIT}, {EBPF_UNIT}).",
-            bin = dst_bin.display(),
-            lib = dst_lib_dir.display()
-        ))
+        if with_broker {
+            run_systemctl(&[
+                "enable",
+                OBSERVER_UNIT,
+                FANOTIFY_UNIT,
+                EBPF_UNIT,
+                BROKER_SOCKET_UNIT,
+                BROKER_SERVICE_UNIT,
+            ])?;
+            Ok(format!(
+                "Staged {bin}, {broker}, {lib}/kavach_probes.bpf.o, {lib}/models/active/ and enabled ({OBSERVER_UNIT}, {FANOTIFY_UNIT}, {EBPF_UNIT}, {BROKER_SOCKET_UNIT}, {BROKER_SERVICE_UNIT}; suspend_ttl={suspend_ttl_secs}s, quarantine_ttl={quarantine_ttl_secs}s).",
+                bin = dst_bin.display(),
+                broker = dst_broker_bin.display(),
+                lib = dst_lib_dir.display(),
+            ))
+        } else {
+            run_systemctl(&["enable", OBSERVER_UNIT, FANOTIFY_UNIT, EBPF_UNIT])?;
+            Ok(format!(
+                "Staged {bin}, {lib}/kavach_probes.bpf.o, {lib}/models/active/ and enabled ({OBSERVER_UNIT}, {FANOTIFY_UNIT}, {EBPF_UNIT}).",
+                bin = dst_bin.display(),
+                lib = dst_lib_dir.display()
+            ))
+        }
     }
 
     pub fn uninstall_service() -> Result<String, String> {
         let _ = stop_service();
-        let _ = run_systemctl(&["disable", EBPF_UNIT, FANOTIFY_UNIT, OBSERVER_UNIT]);
+        let _ = run_systemctl(&[
+            "disable",
+            BROKER_SERVICE_UNIT,
+            BROKER_SOCKET_UNIT,
+            EBPF_UNIT,
+            FANOTIFY_UNIT,
+            OBSERVER_UNIT,
+        ]);
         for path in [
+            Path::new(SYSTEM_UNIT_DIR).join(BROKER_SERVICE_UNIT),
+            Path::new(SYSTEM_UNIT_DIR).join(BROKER_SOCKET_UNIT),
+            Path::new(DEFAULT_BROKER_BIN_INSTALL_PATH).to_path_buf(),
             Path::new(SYSTEM_UNIT_DIR).join(OBSERVER_UNIT),
             Path::new(SYSTEM_UNIT_DIR).join(FANOTIFY_UNIT),
             Path::new(SYSTEM_UNIT_DIR).join(EBPF_UNIT),
@@ -822,25 +972,54 @@ pub mod manager {
         Ok("Uninstalled split Kavach-NPU systemd units.".to_string())
     }
 
+    fn broker_unit_installed() -> bool {
+        Path::new(SYSTEM_UNIT_DIR)
+            .join(BROKER_SERVICE_UNIT)
+            .is_file()
+    }
+
     pub fn start_service() -> Result<String, String> {
+        if broker_unit_installed() {
+            run_systemctl(&[
+                "start",
+                BROKER_SOCKET_UNIT,
+                BROKER_SERVICE_UNIT,
+                OBSERVER_UNIT,
+                FANOTIFY_UNIT,
+                EBPF_UNIT,
+            ])?;
+            return Ok("Started Kavach-NPU broker, observer, and isolated collectors.".to_string());
+        }
         run_systemctl(&["start", OBSERVER_UNIT, FANOTIFY_UNIT, EBPF_UNIT])?;
         Ok("Started Kavach-NPU observer and isolated collectors.".to_string())
     }
 
     pub fn stop_service() -> Result<String, String> {
+        if broker_unit_installed() {
+            run_systemctl(&[
+                "stop",
+                EBPF_UNIT,
+                FANOTIFY_UNIT,
+                OBSERVER_UNIT,
+                BROKER_SERVICE_UNIT,
+                BROKER_SOCKET_UNIT,
+            ])?;
+            return Ok("Stopped Kavach-NPU broker, observer, and isolated collectors.".to_string());
+        }
         run_systemctl(&["stop", EBPF_UNIT, FANOTIFY_UNIT, OBSERVER_UNIT])?;
         Ok("Stopped Kavach-NPU observer and isolated collectors.".to_string())
     }
 
     pub fn query_status() -> Result<String, String> {
+        let mut units = vec![OBSERVER_UNIT, FANOTIFY_UNIT, EBPF_UNIT];
+        if broker_unit_installed() {
+            units.push(BROKER_SOCKET_UNIT);
+            units.push(BROKER_SERVICE_UNIT);
+        }
+        let mut args = vec!["status", "--no-pager"];
+        args.extend(units);
         let output = Command::new("systemctl")
-            .args([
-                "status",
-                "--no-pager",
-                OBSERVER_UNIT,
-                FANOTIFY_UNIT,
-                EBPF_UNIT,
-            ])
+            .args(&args)
             .output()
             .map_err(|e| format!("failed to execute systemctl status: {e}"))?;
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -915,6 +1094,24 @@ mod tests {
         assert!(observer.content.contains("MemoryMax=75M"));
         assert!(!observer.content.contains("LimitMEMLOCK=infinity"));
         assert!(!observer.content.contains("CAP_SYS_ADMIN"));
+        assert!(!observer.content.contains("--broker-socket"));
+
+        let broker_observer_units = linux_service::render_systemd_units_with_broker_opts(
+            std::path::Path::new("/usr/local/bin/kavach-npu"),
+            std::path::Path::new("/usr/local/lib/kavach/kavach_probes.bpf.o"),
+            Some("/run/kavach/broker.sock"),
+            30,
+        );
+        assert!(
+            broker_observer_units[0]
+                .content
+                .contains("--broker-socket /run/kavach/broker.sock")
+        );
+        assert!(
+            broker_observer_units[0]
+                .content
+                .contains("--quarantine-ttl-secs 30")
+        );
 
         let fanotify = &units[1];
         assert_eq!(fanotify.filename, linux_service::FANOTIFY_UNIT);
@@ -948,7 +1145,13 @@ mod tests {
                 .contains("ListenStream=/run/kavach/broker.sock")
         );
         assert_eq!(broker_units[1].filename, linux_service::BROKER_SERVICE_UNIT);
+        assert!(
+            broker_units[1]
+                .content
+                .contains("WorkingDirectory=/usr/local/lib/kavach")
+        );
         assert!(broker_units[1].content.contains("--allow-user kavach"));
+        assert!(broker_units[1].content.contains("--suspend-ttl-secs 30"));
         assert!(broker_units[1].content.contains("CAP_KILL CAP_NET_ADMIN"));
         assert!(
             broker_units[1]
@@ -997,6 +1200,16 @@ mod tests {
             dst_lib
                 .join("models/active/kavach_stage2_int8.json")
                 .is_file()
+        );
+
+        let fake_broker = tmp.join("src_broker");
+        std::fs::write(&fake_broker, b"broker-elf").expect("write broker");
+        let dst_broker = tmp.join("usr/local/bin/kavach-broker");
+        manager::stage_broker_binary(&fake_broker, &dst_broker).expect("stage broker binary");
+        assert!(dst_broker.is_file());
+        assert_eq!(
+            std::fs::metadata(&dst_broker).unwrap().permissions().mode() & 0o777,
+            0o755
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

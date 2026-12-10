@@ -29,12 +29,7 @@ struct InstanceSeqState {
 
 /// Check whether an IP address is protected from quarantine (loopback, unspecified, link-local).
 pub fn is_protected_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified() || v4.is_link_local(),
-        IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
-        }
-    }
+    kavach_core::is_protected_quarantine_ip(ip)
 }
 
 /// Checks whether a cgroup v2 path belongs to critical system services that must never be frozen.
@@ -148,6 +143,10 @@ impl LinuxBrokerPolicy {
 
     pub fn set_allowlist(&mut self, allowlist: Option<AllowlistManifest>) {
         self.allowlist = allowlist;
+    }
+
+    pub fn has_allowlist(&self) -> bool {
+        self.allowlist.is_some()
     }
 
     pub fn suspended_records(&self) -> &[SuspendedProcessRecord] {

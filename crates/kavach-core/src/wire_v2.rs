@@ -328,6 +328,47 @@ impl VerdictV2 {
     }
 }
 
+/// Parses field 22 (`starttime` ticks) from `/proc/<pid>/stat`, safely handling `comm` parens.
+pub fn parse_linux_proc_starttime(raw: &str) -> Option<u64> {
+    let rparen = raw.rfind(')')?;
+    let after_comm = raw.get(rparen + 1..)?.trim_start();
+    // After ') ', fields start at field 3 (state); field 22 is index 19 (0-based).
+    after_comm
+        .split_whitespace()
+        .nth(19)
+        .and_then(|tok| tok.parse::<u64>().ok())
+}
+
+/// Reads live `starttime` ticks for `pid` from `/proc/<pid>/stat`.
+#[cfg(target_os = "linux")]
+pub fn read_linux_proc_starttime(pid: u32) -> Result<u64, String> {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map_err(|e| format!("failed reading /proc/{pid}/stat: {e}"))?;
+    parse_linux_proc_starttime(&raw)
+        .ok_or_else(|| format!("malformed /proc/{pid}/stat starttime field"))
+}
+
+/// Decodes a 64-character SHA-256 hex digest into a 32-byte array.
+pub fn decode_sha256_hex(hex_str: &str) -> Result<[u8; 32], String> {
+    let bytes = hex::decode(hex_str).map_err(|e| format!("invalid sha256 hex: {e}"))?;
+    <[u8; 32]>::try_from(bytes.as_slice())
+        .map_err(|_| format!("invalid sha256 byte length: {}", bytes.len()))
+}
+
+/// Returns true for addresses protected from network quarantine (loopback, unspecified, link-local).
+pub fn is_protected_quarantine_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            v6.to_ipv4_mapped()
+                .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified() || v4.is_link_local())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

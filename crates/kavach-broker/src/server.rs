@@ -98,8 +98,8 @@ impl LinuxBrokerServer {
             .listener
             .accept()
             .map_err(|_| DispatchError::BrokerUnreachable)?;
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
 
         let peer = read_peer_creds(&stream)?;
         if peer.uid != self.allowed_uid {
@@ -126,9 +126,14 @@ impl LinuxBrokerServer {
         let (target_cgroup, target_exe_path, target_exe_sha256) =
             if verdict.requested_action.requires_process() {
                 let cgroup = read_proc_cgroup(verdict.target_process_id);
-                let exe = read_proc_exe(verdict.target_process_id);
-                let sha = exe.as_deref().and_then(|p| sha256_file_hex(p).ok());
-                let exe_str = exe.map(|p| p.to_string_lossy().into_owned());
+                let (exe_str, sha) = if policy.has_allowlist() {
+                    let exe = read_proc_exe(verdict.target_process_id);
+                    let sha = exe.as_deref().and_then(|p| sha256_file_hex(p).ok());
+                    let exe_str = exe.map(|p| p.to_string_lossy().into_owned());
+                    (exe_str, sha)
+                } else {
+                    (None, None)
+                };
                 (cgroup, exe_str, sha)
             } else {
                 (None, None, None)

@@ -55,7 +55,9 @@ pub use linux_journal::{
     classify_journal_entry, parse_journal_json_line,
 };
 #[cfg(target_os = "linux")]
-pub use linux_observer::{UnixVerdictServer, default_socket_path};
+pub use linux_observer::{
+    LinuxBrokerV2Client, UnixBrokerV2Dispatcher, UnixVerdictServer, default_socket_path,
+};
 #[cfg(target_os = "linux")]
 pub use linux_preflight::{LinuxPreflightReport, LockdownMode, WatchMountInfo};
 #[cfg(windows)]

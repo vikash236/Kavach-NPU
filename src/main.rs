@@ -853,11 +853,123 @@ fn run_ebpf_collector(obj_override: Option<&str>, socket_override: Option<&str>,
 
 #[cfg(target_os = "linux")]
 pub fn run_live_sentinel_daemon_ext(config: &KavachConfig, continuous: bool, max_ticks: usize) {
+    let env_broker = std::env::var("KAVACH_BROKER_SOCKET")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    run_live_sentinel_daemon_configured(config, continuous, max_ticks, env_broker.as_deref(), 30);
+}
+
+#[cfg(target_os = "linux")]
+struct BrokerDispatchGuard {
+    client: Option<kavach_sensors::LinuxBrokerV2Client>,
+    recent_suspends: std::collections::HashMap<(u32, u64), u64>,
+    recent_quarantines: std::collections::HashMap<IpAddr, u64>,
+}
+
+#[cfg(target_os = "linux")]
+impl BrokerDispatchGuard {
+    fn new(client: Option<kavach_sensors::LinuxBrokerV2Client>) -> Self {
+        Self {
+            client,
+            recent_suspends: std::collections::HashMap::new(),
+            recent_quarantines: std::collections::HashMap::new(),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.client.is_some()
+    }
+
+    fn mode_label(&self) -> &'static str {
+        if self.is_active() {
+            "broker_dispatch"
+        } else {
+            "observer_only"
+        }
+    }
+
+    fn dispatch_suspend(
+        &mut self,
+        pid: u32,
+        outcome_ticks: Option<u64>,
+        evidence_count: u8,
+        tag: &str,
+        detail: &str,
+        now_ms: u64,
+    ) -> Option<String> {
+        let client = self.client.as_mut()?;
+        let ticks = outcome_ticks.or_else(|| kavach_core::read_linux_proc_starttime(pid).ok())?;
+        self.recent_suspends.retain(|_, exp| *exp > now_ms);
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            self.recent_suspends.entry((pid, ticks))
+        {
+            let digest =
+                kavach_sensors::LinuxBrokerV2Client::build_evidence_digest(tag, pid, detail);
+            match client.submit_process_suspend(pid, ticks, evidence_count, digest, now_ms) {
+                Ok(()) => {
+                    entry.insert(now_ms.saturating_add(5_000));
+                    Some("ok".to_string())
+                }
+                Err(err) => Some(format!("rejected:{err:?}")),
+            }
+        } else {
+            Some("deduped".to_string())
+        }
+    }
+
+    fn dispatch_quarantine(
+        &mut self,
+        addr: IpAddr,
+        port: u16,
+        protocol: u8,
+        pid: u32,
+        now_ms: u64,
+    ) -> Option<String> {
+        let client = self.client.as_mut()?;
+        if kavach_core::is_protected_quarantine_ip(addr) {
+            return Some("skipped_protected_ip".to_string());
+        }
+        self.recent_quarantines.retain(|_, exp| *exp > now_ms);
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            self.recent_quarantines.entry(addr)
+        {
+            let spec = kavach_core::NetworkQuarantineSpec {
+                addr,
+                port,
+                protocol,
+                ttl_seconds: client.quarantine_ttl_seconds(),
+            };
+            let digest = kavach_sensors::LinuxBrokerV2Client::build_evidence_digest(
+                "head2b_stage2",
+                pid,
+                &format!("{addr}:{port}"),
+            );
+            match client.submit_network_quarantine(spec, 1, digest, now_ms) {
+                Ok(()) => {
+                    entry.insert(now_ms.saturating_add(5_000));
+                    Some("ok".to_string())
+                }
+                Err(err) => Some(format!("rejected:{err:?}")),
+            }
+        } else {
+            Some("deduped".to_string())
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn run_live_sentinel_daemon_configured(
+    config: &KavachConfig,
+    continuous: bool,
+    max_ticks: usize,
+    broker_socket: Option<&str>,
+    quarantine_ttl_secs: u32,
+) {
     use kavach_sensors::{
         AlertBroadcaster, AlertSeverity, CollectorIngestServer, CollectorMessage,
         DEFAULT_ALERT_RATE_LIMIT_MS, EbpfCollectorMessage, EbpfIngestServer,
         EbpfTelemetryProcessor, JournalConsumer, JournalCursorState, JournalctlStream,
-        TripwireWorkerPool, UnixVerdictServer, WorkloadSuppressionPolicy,
+        LinuxBrokerV2Client, TripwireWorkerPool, UnixVerdictServer, WorkloadSuppressionPolicy,
         default_alert_socket_path, default_collector_socket_path, default_ebpf_socket_path,
         default_socket_path,
     };
@@ -926,6 +1038,21 @@ pub fn run_live_sentinel_daemon_ext(config: &KavachConfig, continuous: bool, max
     };
     let npu_session = NpuSession::from_config(config, &kavach_core::PINNED_REFERENCE_PUBLIC_KEY);
     let stage2_verifier = npu_session.stage2_verifier();
+    let mut broker = BrokerDispatchGuard::new(match (broker_socket, npu_session.state()) {
+        (Some(sock), kavach_core::npu::NpuState::Active { manifest }) => {
+            kavach_core::decode_sha256_hex(&manifest.onnx.sha256)
+                .ok()
+                .map(|sha| {
+                    LinuxBrokerV2Client::new(
+                        sock,
+                        sha,
+                        config.allowlist.required_policy_generation,
+                        quarantine_ttl_secs,
+                    )
+                })
+        }
+        _ => None,
+    });
     let tripwire_pool = TripwireWorkerPool::spawn_with_stage2(
         WorkloadSuppressionPolicy::default(),
         stage2_verifier.clone(),
@@ -957,8 +1084,11 @@ pub fn run_live_sentinel_daemon_ext(config: &KavachConfig, continuous: bool, max
     };
 
     println!(
-        "{{\"level\":\"info\",\"event\":\"observer_started\",\"mode\":\"observer_only\",\"inference\":\"CPU_BASELINE\",\"stage2_active\":{},\"journal_active\":{},\"alert_socket_active\":{},\"fanotify_ingest_active\":{},\"ebpf_ingest_active\":{}}}",
+        "{{\"level\":\"info\",\"event\":\"observer_started\",\"mode\":\"{}\",\"inference\":\"CPU_BASELINE\",\"stage2_active\":{},\"broker_active\":{},\"quarantine_ttl_secs\":{},\"journal_active\":{},\"alert_socket_active\":{},\"fanotify_ingest_active\":{},\"ebpf_ingest_active\":{}}}",
+        broker.mode_label(),
         stage2_verifier.is_some(),
+        broker.is_active(),
+        quarantine_ttl_secs,
         journal_stream.is_some(),
         alert_broadcaster.is_some(),
         collector_server.is_some(),
@@ -1023,13 +1153,26 @@ pub fn run_live_sentinel_daemon_ext(config: &KavachConfig, continuous: bool, max
         let mut tripwire_sampled = false;
         for outcome in tripwire_pool.drain_outcomes(64) {
             tripwire_sampled = true;
+            let now_ms = now_unix_ms();
             if let Some(ref s2) = outcome.stage2
                 && s2.detected_malicious
             {
                 let score = s2.score.unwrap_or(0.0);
+                let broker_status = broker.dispatch_suspend(
+                    outcome.pid,
+                    outcome.start_ticks,
+                    1,
+                    "head2a_stage2",
+                    &outcome.path,
+                    now_ms,
+                );
                 println!(
-                    "{{\"level\":\"alert\",\"event\":\"stage2_sparse_encryption\",\"pid\":{},\"score\":{:.4},\"threshold\":{:.2},\"mode\":\"observer_only\"}}",
-                    outcome.pid, score, s2.threshold
+                    "{{\"level\":\"alert\",\"event\":\"stage2_sparse_encryption\",\"pid\":{},\"score\":{:.4},\"threshold\":{:.2},\"mode\":\"{}\",\"broker_dispatch\":\"{}\"}}",
+                    outcome.pid,
+                    score,
+                    s2.threshold,
+                    broker.mode_label(),
+                    broker_status.as_deref().unwrap_or("disabled")
                 );
                 publish_observer_alert(
                     &mut alert_broadcaster,
@@ -1037,19 +1180,31 @@ pub fn run_live_sentinel_daemon_ext(config: &KavachConfig, continuous: bool, max
                     "tripwire-stage2",
                     "Stage2SparseEncryptionDetected",
                     format!(
-                        "PID {} Stage-2 Head 2A score={score:.4} >= {:.2} (observer_only)",
-                        outcome.pid, s2.threshold
+                        "PID {} Stage-2 Head 2A score={score:.4} >= {:.2} ({})",
+                        outcome.pid,
+                        s2.threshold,
+                        broker_status.as_deref().unwrap_or("observer_only")
                     ),
                     Some("Fanotify".into()),
                     None,
                 );
             }
             if let Some(burst) = outcome.burst {
+                let broker_status = broker.dispatch_suspend(
+                    burst.pid,
+                    outcome.start_ticks,
+                    2,
+                    "tripwire_burst",
+                    &outcome.path,
+                    now_ms,
+                );
                 println!(
-                    "{{\"level\":\"alert\",\"event\":\"tripwire_burst\",\"pid\":{},\"distinct_files\":{},\"max_entropy\":{:.4},\"mode\":\"observer_only\"}}",
+                    "{{\"level\":\"alert\",\"event\":\"tripwire_burst\",\"pid\":{},\"distinct_files\":{},\"max_entropy\":{:.4},\"mode\":\"{}\",\"broker_dispatch\":\"{}\"}}",
                     burst.pid,
                     burst.distinct_files.len(),
-                    burst.entropy_summary.max_entropy
+                    burst.entropy_summary.max_entropy,
+                    broker.mode_label(),
+                    broker_status.as_deref().unwrap_or("disabled")
                 );
                 publish_observer_alert(
                     &mut alert_broadcaster,
@@ -1205,9 +1360,23 @@ pub fn run_live_sentinel_daemon_ext(config: &KavachConfig, continuous: bool, max
                             && s2.detected_malicious
                         {
                             let score = s2.score.unwrap_or(0.0);
+                            let now_ms = now_unix_ms();
+                            let broker_status = broker.dispatch_quarantine(
+                                ev.dst_ip,
+                                ev.dport,
+                                ev.protocol.min(255) as u8,
+                                ev.pid,
+                                now_ms,
+                            );
                             println!(
-                                "{{\"level\":\"alert\",\"event\":\"stage2_temporal_beacon\",\"pid\":{},\"score\":{:.4},\"threshold\":{:.2},\"mode\":\"observer_only\"}}",
-                                ev.pid, score, s2.threshold
+                                "{{\"level\":\"alert\",\"event\":\"stage2_temporal_beacon\",\"pid\":{},\"dst_ip\":\"{}\",\"dport\":{},\"score\":{:.4},\"threshold\":{:.2},\"mode\":\"{}\",\"broker_dispatch\":\"{}\"}}",
+                                ev.pid,
+                                ev.dst_ip,
+                                ev.dport,
+                                score,
+                                s2.threshold,
+                                broker.mode_label(),
+                                broker_status.as_deref().unwrap_or("disabled")
                             );
                             publish_observer_alert(
                                 &mut alert_broadcaster,
@@ -1215,8 +1384,12 @@ pub fn run_live_sentinel_daemon_ext(config: &KavachConfig, continuous: bool, max
                                 "beacon-stage2",
                                 "Stage2TemporalBeaconDetected",
                                 format!(
-                                    "PID {} Stage-2 Head 2B score={score:.4} >= {:.2} (observer_only)",
-                                    ev.pid, s2.threshold
+                                    "PID {} -> {}:{} Stage-2 Head 2B score={score:.4} >= {:.2} ({})",
+                                    ev.pid,
+                                    ev.dst_ip,
+                                    ev.dport,
+                                    s2.threshold,
+                                    broker_status.as_deref().unwrap_or("observer_only")
                                 ),
                                 Some("Ebpf".into()),
                                 None,
@@ -1458,14 +1631,55 @@ fn main() {
             }
             match args[2].as_str() {
                 "install" => {
-                    let bin_path = if args.len() > 4 && args[3] == "--path" {
-                        Some(args[4].as_str())
-                    } else if args.len() > 3 && !args[3].starts_with('-') {
-                        Some(args[3].as_str())
-                    } else {
-                        None
+                    let bin_path = args
+                        .windows(2)
+                        .find(|w| w[0] == "--path")
+                        .map(|w| w[1].as_str())
+                        .or_else(|| {
+                            args.get(3)
+                                .filter(|a| !a.starts_with('-'))
+                                .map(String::as_str)
+                        });
+                    let with_broker = args.iter().any(|a| a == "--with-broker");
+                    let broker_path = args
+                        .windows(2)
+                        .find(|w| w[0] == "--broker-path")
+                        .map(|w| w[1].as_str());
+                    let parse_ttl = |flag: &str, default_val: u32, max_val: u32| -> u32 {
+                        let Some(raw) = args
+                            .windows(2)
+                            .find(|w| w[0] == flag)
+                            .map(|w| w[1].as_str())
+                        else {
+                            return default_val;
+                        };
+                        match raw.parse::<u32>() {
+                            Ok(v) if (10..=max_val).contains(&v) => v,
+                            _ => {
+                                eprintln!(
+                                    "Invalid {flag} '{raw}' (expected integer 10..={max_val})"
+                                );
+                                std::process::exit(2);
+                            }
+                        }
                     };
-                    match service::manager::install_service(bin_path) {
+                    let suspend_ttl = parse_ttl(
+                        "--suspend-ttl-secs",
+                        service::DEFAULT_DRILL_TTL_SECONDS,
+                        86_400,
+                    );
+                    let quarantine_ttl = parse_ttl(
+                        "--quarantine-ttl-secs",
+                        service::DEFAULT_DRILL_TTL_SECONDS,
+                        3_600,
+                    );
+                    match service::manager::install_service_with_options(
+                        bin_path,
+                        broker_path,
+                        with_broker,
+                        suspend_ttl,
+                        quarantine_ttl,
+                    ) {
                         Ok(msg) => println!("{}", msg),
                         Err(e) => {
                             eprintln!("Error installing service: {}", e);
@@ -1511,7 +1725,28 @@ fn main() {
                     }
                     #[cfg(target_os = "linux")]
                     {
-                        run_live_sentinel_daemon_ext(&config, true, 0);
+                        let broker_socket = args
+                            .windows(2)
+                            .find(|w| w[0] == "--broker-socket")
+                            .map(|w| w[1].clone())
+                            .or_else(|| {
+                                std::env::var("KAVACH_BROKER_SOCKET")
+                                    .ok()
+                                    .filter(|s| !s.trim().is_empty())
+                            });
+                        let quarantine_ttl = args
+                            .windows(2)
+                            .find(|w| w[0] == "--quarantine-ttl-secs")
+                            .and_then(|w| w[1].parse::<u32>().ok())
+                            .filter(|v| (10..=3_600).contains(v))
+                            .unwrap_or(service::DEFAULT_DRILL_TTL_SECONDS);
+                        run_live_sentinel_daemon_configured(
+                            &config,
+                            true,
+                            0,
+                            broker_socket.as_deref(),
+                            quarantine_ttl,
+                        );
                     }
                     #[cfg(all(not(windows), not(target_os = "linux")))]
                     {

@@ -521,9 +521,14 @@ dependencies = [
 name = "kavach-broker"
 version = "0.3.0-alpha"
 dependencies = [
+ "ed25519-dalek",
+ "hex",
  "kavach-core",
+ "kavach-sensors",
  "libc",
  "nix",
+ "serde_json",
+ "sha2",
  "signal-hook",
 ]
 

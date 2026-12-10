@@ -9,6 +9,26 @@ fn now_unix_ms() -> u64 {
 }
 
 #[cfg(target_os = "linux")]
+fn resolve_suspend_ttl_seconds(args: &[String], config_default: u32) -> Result<u32, String> {
+    let Some(raw_ttl) = args
+        .windows(2)
+        .find(|w| w[0] == "--suspend-ttl-secs")
+        .map(|w| &w[1])
+    else {
+        return Ok(config_default);
+    };
+    let parsed = raw_ttl
+        .parse::<u32>()
+        .map_err(|e| format!("invalid --suspend-ttl-secs '{raw_ttl}': {e}"))?;
+    if !(10..=86_400).contains(&parsed) {
+        return Err(format!(
+            "--suspend-ttl-secs ({parsed}) must be between 10 and 86400 seconds"
+        ));
+    }
+    Ok(parsed)
+}
+
+#[cfg(target_os = "linux")]
 fn resolve_allowed_uid(args: &[String]) -> Result<u32, String> {
     if let Some(raw_uid) = args
         .windows(2)
@@ -143,7 +163,35 @@ fn run_broker() {
 
     let execute_mutations = cfg!(feature = "active-containment");
 
-    let config = KavachConfig::safe_defaults();
+    let config = if let Some(cfg_path) = args
+        .windows(2)
+        .find(|w| w[0] == "--config")
+        .map(|w| PathBuf::from(&w[1]))
+    {
+        let (cfg, err) = KavachConfig::load_or_safe_defaults(&cfg_path);
+        if let Some(e) = err {
+            eprintln!(
+                "{{\"level\":\"error\",\"event\":\"config_load_failed\",\"path\":\"{}\",\"error\":\"{}\"}}",
+                cfg_path.display(),
+                e.to_string().replace('"', "'")
+            );
+            std::process::exit(1);
+        }
+        cfg
+    } else {
+        KavachConfig::safe_defaults()
+    };
+    let suspend_ttl_seconds =
+        match resolve_suspend_ttl_seconds(&args, config.containment.suspend_action_ttl_seconds) {
+            Ok(ttl) => ttl,
+            Err(e) => {
+                eprintln!(
+                    "{{\"level\":\"error\",\"event\":\"broker_invalid_ttl\",\"error\":\"{}\"}}",
+                    e.replace('"', "'")
+                );
+                std::process::exit(2);
+            }
+        };
     let allowlist_path = args
         .windows(2)
         .find(|w| w[0] == "--allowlist")
@@ -163,11 +211,10 @@ fn run_broker() {
     let npu_session = NpuSession::from_config(&config, &kavach_core::PINNED_REFERENCE_PUBLIC_KEY);
     let (model_sha, is_degraded) = match npu_session.state() {
         NpuState::Active { manifest } => {
-            let mut sha = [0u8; 32];
-            if let Ok(bytes) = decode_hex_32(&manifest.onnx.sha256) {
-                sha = bytes;
+            match kavach_core::decode_sha256_hex(&manifest.onnx.sha256) {
+                Ok(sha) => (sha, false),
+                Err(_) => ([0u8; 32], true),
             }
-            (sha, false)
         }
         NpuState::DegradedObserver { .. } => ([0u8; 32], true),
     };
@@ -178,7 +225,7 @@ fn run_broker() {
         config.containment.minimum_corroborating_evidence,
         model_sha,
         is_degraded,
-        config.containment.suspend_action_ttl_seconds,
+        suspend_ttl_seconds,
     );
     policy.set_allowlist(loaded_allowlist);
 
@@ -207,8 +254,8 @@ fn run_broker() {
     let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, stop.clone());
 
     println!(
-        "{{\"level\":\"info\",\"event\":\"broker_started\",\"active_containment\":{},\"model_degraded\":{}}}",
-        execute_mutations, is_degraded
+        "{{\"level\":\"info\",\"event\":\"broker_started\",\"active_containment\":{},\"model_degraded\":{},\"suspend_ttl_secs\":{}}}",
+        execute_mutations, is_degraded, suspend_ttl_seconds
     );
 
     while !stop.load(Ordering::Relaxed) {
@@ -242,20 +289,6 @@ fn run_broker() {
     println!("{{\"level\":\"info\",\"event\":\"broker_stopped\"}}");
 }
 
-#[cfg(target_os = "linux")]
-fn decode_hex_32(hex_str: &str) -> Result<[u8; 32], ()> {
-    let bytes = hex_str.as_bytes();
-    if bytes.len() != 64 {
-        return Err(());
-    }
-    let mut out = [0u8; 32];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let pair = std::str::from_utf8(&bytes[i * 2..i * 2 + 2]).map_err(|_| ())?;
-        *slot = u8::from_str_radix(pair, 16).map_err(|_| ())?;
-    }
-    Ok(out)
-}
-
 fn main() {
     #[cfg(target_os = "linux")]
     run_broker();
@@ -269,7 +302,7 @@ fn main() {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::resolve_allowed_uid;
+    use super::{resolve_allowed_uid, resolve_suspend_ttl_seconds};
 
     #[test]
     fn test_resolve_allowed_uid_explicit_and_errors() {
@@ -293,5 +326,25 @@ mod tests {
             "definitely_missing_kavach_user_xyz".to_string(),
         ];
         assert!(resolve_allowed_uid(&bad_user).is_err());
+    }
+
+    #[test]
+    fn test_resolve_suspend_ttl_override_bounds() {
+        let base = vec!["kavach-broker".to_string()];
+        assert_eq!(resolve_suspend_ttl_seconds(&base, 3600).unwrap(), 3600);
+
+        let drill = vec![
+            "kavach-broker".to_string(),
+            "--suspend-ttl-secs".to_string(),
+            "30".to_string(),
+        ];
+        assert_eq!(resolve_suspend_ttl_seconds(&drill, 3600).unwrap(), 30);
+
+        let too_low = vec![
+            "kavach-broker".to_string(),
+            "--suspend-ttl-secs".to_string(),
+            "5".to_string(),
+        ];
+        assert!(resolve_suspend_ttl_seconds(&too_low, 3600).is_err());
     }
 }
