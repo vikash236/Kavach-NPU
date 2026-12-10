@@ -615,4 +615,143 @@ mod tests {
         assert_eq!(corpus.sessions.len(), 2);
         assert_eq!(corpus.payload_sha256.len(), 64);
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_run_phase3_lab_daemon_end_to_end_sockets() {
+        use kavach_sensors::{
+            CollectorClient, CollectorMessage, EBPF_EVENT_WIRE_SIZE, EbpfCollectorClient,
+            EbpfCollectorMessage, FanotifySampleJob, FileIdentityKey, decode_ebpf_event,
+        };
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        use std::thread;
+        use std::time::Duration;
+
+        let base = std::env::temp_dir().join(format!("kavach-p3-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let ebpf_sock = base.join("ebpf.sock");
+        let fan_sock = base.join("fanotify.sock");
+        let ctrl_sock = base.join("ctrl.sock");
+        let out_json = base.join("corpus.json");
+
+        let e_s = ebpf_sock.clone();
+        let f_s = fan_sock.clone();
+        let c_s = ctrl_sock.clone();
+        let o_j = out_json.clone();
+        let srv_handle =
+            thread::spawn(move || run_phase3_lab_daemon(&e_s, &f_s, &c_s, "172.30.0.0/24", &o_j));
+
+        for _ in 0..40 {
+            if ctrl_sock.exists() && ebpf_sock.exists() && fan_sock.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        let ctrl_call = |cmd_json: &str| -> String {
+            let mut s = UnixStream::connect(&ctrl_sock).expect("connect ctrl");
+            s.write_all(cmd_json.as_bytes()).unwrap();
+            s.write_all(b"\n").unwrap();
+            let mut r = BufReader::new(s);
+            let mut resp = String::new();
+            r.read_line(&mut resp).unwrap();
+            resp.trim().to_string()
+        };
+
+        let mut fan_client = CollectorClient::connect(&fan_sock).expect("connect fan");
+        let mut ebpf_client = EbpfCollectorClient::connect(&ebpf_sock).expect("connect ebpf");
+
+        assert_eq!(
+            ctrl_call(
+                r#"{"cmd":"isolation_proof","network_name":"kavach-phase3-net","subnet":"172.30.0.0/24","probe_target":"8.8.8.8:53","egress_blocked":true,"observed_error":"ENETUNREACH"}"#
+            ),
+            "OK"
+        );
+
+        assert_eq!(
+            ctrl_call(
+                r#"{"cmd":"begin_session","session_id":"phase3-r1:sess-train-0","scenario":"r1_full_encrypt","split":"train","head":"head2a","is_malicious":true,"is_benign_high_entropy":false,"watch_subdir":"/home/lab/r1"}"#
+            ),
+            "OK"
+        );
+        // Host file outside watch_subdir must be ignored; lab file inside must be captured.
+        fan_client
+            .send(&CollectorMessage::Sample(FanotifySampleJob {
+                pid: 99,
+                start_ticks: None,
+                file_id: FileIdentityKey {
+                    dev: 1,
+                    ino: 1,
+                    mtime_sec: 1,
+                    mtime_nsec: 0,
+                    size: 1024,
+                },
+                path: "/home/hell-gamer/desktop.txt".into(),
+                is_rename: false,
+                payload: vec![0x41; 1024],
+                timestamp_unix_ms: 1000,
+                cgroup: None,
+                exe_sha256: None,
+            }))
+            .unwrap();
+        fan_client
+            .send(&CollectorMessage::Sample(FanotifySampleJob {
+                pid: 100,
+                start_ticks: None,
+                file_id: FileIdentityKey {
+                    dev: 1,
+                    ino: 2,
+                    mtime_sec: 1,
+                    mtime_nsec: 0,
+                    size: 4096,
+                },
+                path: "/home/lab/r1/sample_00.dat".into(),
+                is_rename: false,
+                payload: (0..4096).map(|i| (i * 73 % 256) as u8).collect(),
+                timestamp_unix_ms: 1001,
+                cgroup: None,
+                exe_sha256: None,
+            }))
+            .unwrap();
+        assert_eq!(
+            ctrl_call(r#"{"cmd":"end_session","session_id":"phase3-r1:sess-train-0"}"#),
+            "OK 1"
+        );
+
+        assert_eq!(
+            ctrl_call(
+                r#"{"cmd":"begin_session","session_id":"phase3-c1:sess-test-0","scenario":"c1_tight_beacon","split":"test","head":"head2b","is_malicious":true,"is_benign_high_entropy":false,"watch_subdir":null}"#
+            ),
+            "OK"
+        );
+        for i in 1..=64u64 {
+            let mut raw = vec![0u8; EBPF_EVENT_WIRE_SIZE];
+            raw[..8].copy_from_slice(&(i * 200_000_000).to_ne_bytes());
+            raw[8..12].copy_from_slice(&4242u32.to_ne_bytes());
+            raw[16..18].copy_from_slice(&3u16.to_ne_bytes()); // TcpProbe
+            raw[18..20].copy_from_slice(&2u16.to_ne_bytes()); // AF_INET
+            raw[20..22].copy_from_slice(&50000u16.to_ne_bytes());
+            raw[22..24].copy_from_slice(&443u16.to_ne_bytes());
+            raw[24..28].copy_from_slice(&128u32.to_ne_bytes());
+            raw[28..30].copy_from_slice(&6u16.to_ne_bytes());
+            raw[32..36].copy_from_slice(&[172, 30, 0, 2]);
+            raw[48..52].copy_from_slice(&[172, 30, 0, 3]);
+            let ev = decode_ebpf_event(&raw).unwrap();
+            ebpf_client.send(&EbpfCollectorMessage::Event(ev)).unwrap();
+        }
+        assert_eq!(
+            ctrl_call(r#"{"cmd":"end_session","session_id":"phase3-c1:sess-test-0"}"#),
+            "OK 1"
+        );
+        assert_eq!(ctrl_call(r#"{"cmd":"finish"}"#), "OK");
+
+        let corpus = srv_handle.join().unwrap().expect("daemon join");
+        assert_eq!(corpus.head2a_samples.len(), 1);
+        assert_eq!(corpus.head2b_samples.len(), 1);
+        assert!(corpus.head2b_samples[0].would_escalate);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

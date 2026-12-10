@@ -151,24 +151,24 @@ run_head2a_session() {
   }))' "$sess_id" "$scenario" "$split" "$is_mal" "$is_bhe" "$wdir")
   ctrl_send "$msg" >/dev/null
 
-  docker run --rm --network "$NET_NAME" -v "$wdir:/lab_vol" "$IMAGE" python3 -c '
-import io, os, sys, tarfile, time
+  # Generate synthetic byte payloads or real compressed tar.gz inside the isolated --internal
+  # container and write them directly on the host's `/` vfsmount scratch directory so
+  # `FAN_MARK_MOUNT` captures every `FAN_CLOSE_WRITE` through the production collector path.
+  docker run --rm --network "$NET_NAME" "$IMAGE" python3 -c '
+import io, os, struct, sys, tarfile, time
 scen = sys.argv[1]
-out_dir = "/lab_vol"
 seed_base = int(time.time() * 1000) & 0xFFFF
 plain_block = (b"Project architecture budget invoice report status table \n" * 80)[:4096]
 for i in range(6):
-    p = f"{out_dir}/sample_{i:02d}.dat"
+    fname = f"sample_{i:02d}.dat"
     if scen == "r1_full_encrypt":
         data = os.urandom(16384)
-        delay = 0.015
     elif scen in ("r2_sparse_encrypt", "r3_slow_sparse"):
         parts = []
         for b in range(4):
             take_enc = (b % 2 == 0) if (i % 2 == 0) else (b == 0)
             parts.append(os.urandom(4096) if take_enc else plain_block)
         data = b"".join(parts)
-        delay = 0.02 if scen == "r2_sparse_encrypt" else 0.30
     elif scen == "bio_compressed":
         buf = io.BytesIO()
         lines = [
@@ -181,14 +181,33 @@ for i in range(6):
             ti.size = len(raw_blob)
             tf.addfile(ti, io.BytesIO(raw_blob))
         data = buf.getvalue()
-        p = f"{out_dir}/archive_{i:02d}.tar.gz"
-        delay = 0.02
+        fname = f"archive_{i:02d}.tar.gz"
     else:
         raise SystemExit(f"unknown head2a scenario: {scen}")
+    nb = fname.encode()
+    sys.stdout.buffer.write(struct.pack("<II", len(nb), len(data)))
+    sys.stdout.buffer.write(nb)
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+' "$scenario" | python3 -c '
+import os, struct, sys, time
+wdir, scen = sys.argv[1], sys.argv[2]
+delay = 0.30 if scen == "r3_slow_sparse" else 0.04
+buf = sys.stdin.buffer
+while True:
+    hdr = buf.read(8)
+    if not hdr:
+        break
+    nlen, dlen = struct.unpack("<II", hdr)
+    fname = buf.read(nlen).decode()
+    data = buf.read(dlen)
+    p = os.path.join(wdir, fname)
     with open(p, "wb") as f:
         f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
     time.sleep(delay)
-' "$scenario"
+' "$wdir" "$scenario"
 
   local cnt
   cnt=$(ctrl_send "{\"cmd\":\"end_session\",\"session_id\":\"$sess_id\"}")
@@ -255,23 +274,23 @@ for _ in range(20):
 if sock is None:
     raise SystemExit(f"failed to connect to {ip}:443")
 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-steps = 84
+steps = 96
 for t in range(steps):
     if scen == "c1_tight_beacon":
-        sz = 1320 if t >= 60 else 128
-        dt = 0.18 * rng.uniform(0.92, 1.08)
+        sz = 1320 if t >= 64 else 128
+        dt = 0.16 * rng.uniform(0.92, 1.08)
     elif scen == "c2_moderate_beacon":
         sz = 140
-        dt = 0.25 * rng.uniform(0.84, 1.16)
+        dt = 0.22 * rng.uniform(0.84, 1.16)
     elif scen == "c3_fast_beacon":
         sz = 256
-        dt = 0.15 * rng.uniform(0.95, 1.05)
+        dt = 0.13 * rng.uniform(0.95, 1.05)
     elif scen == "bnet_http2_keepalive":
         sz = rng.choice([48, 64, 96, 128])
-        dt = 0.22 * rng.uniform(0.55, 1.45)
+        dt = 0.18 * rng.uniform(0.55, 1.45)
     elif scen == "bnet_lsp_poll":
         sz = rng.randint(96, 480)
-        dt = rng.uniform(0.14, 0.48)
+        dt = rng.uniform(0.14, 0.40)
     elif scen == "bnet_tls_burst":
         sz = rng.randint(600, 1400)
         dt = rng.uniform(0.002, 0.008)
