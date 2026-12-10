@@ -4,51 +4,77 @@
     "minor": 0
   },
   "bundle_version": "0.1.0-reference",
-  "rollback_generation": 1,
+  "rollback_generation": 2,
   "created_at": "2026-09-23T00:00:00Z",
-  "key_id": "reference-model-2026-b",
+  "key_id": "reference-model-2026-c",
   "onnx": {
     "file": "kavach_multitask_int8.onnx",
     "sha256": "485a9f8f7988dcd56fae1e9d7753eb3498d17c075582ac3aff95978c4ca1836d",
     "opset": 21,
     "quantization": "int8_qdq"
   },
+  "stage2_weights": {
+    "file": "kavach_stage2_int8.json",
+    "sha256": "385d095e71229d7361307fad531004e46e11931e6ae9f9fb01d617ef8d57e818",
+    "schema_version": "kavach-stage2-weights-v1"
+  },
   "tensors": [
     {
       "name": "io_input",
       "direction": "input",
       "dtype": "int8",
-      "shape": [1, 10, 4]
+      "shape": [
+        1,
+        10,
+        4
+      ]
     },
     {
       "name": "io_score",
       "direction": "output",
       "dtype": "float32",
-      "shape": [1, 1]
+      "shape": [
+        1,
+        1
+      ]
     },
     {
       "name": "net_input",
       "direction": "input",
       "dtype": "int8",
-      "shape": [1, 32, 4]
+      "shape": [
+        1,
+        32,
+        4
+      ]
     },
     {
       "name": "net_score",
       "direction": "output",
       "dtype": "float32",
-      "shape": [1, 1]
+      "shape": [
+        1,
+        1
+      ]
     },
     {
       "name": "audit_input",
       "direction": "input",
       "dtype": "int8",
-      "shape": [1, 16, 4]
+      "shape": [
+        1,
+        16,
+        4
+      ]
     },
     {
       "name": "audit_score",
       "direction": "output",
       "dtype": "float32",
-      "shape": [1, 1]
+      "shape": [
+        1,
+        1
+      ]
     }
   ],
   "compatibility": {
@@ -61,6 +87,6 @@
       "max_exclusive": "1.22.0"
     }
   },
-  "evaluation_report_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "evaluation_report_sha256": "4017d0a96af6fb216de8281f3cd15ab28693b237dc395008104e22f8606074ff",
   "sbom_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 }

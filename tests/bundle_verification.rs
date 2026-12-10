@@ -9,13 +9,20 @@ use std::path::{Path, PathBuf};
 fn test_live_active_bundle_verification() {
     let bundle_path = PathBuf::from("models/active");
     let vk = pinned_reference_verifying_key();
-    let manifest = verify_bundle_dir(&bundle_path, &vk, 1).expect("bundle must verify");
+    let (manifest, stage2) =
+        kavach_core::manifest::verify_bundle_dir_with_stage2(&bundle_path, &vk, 2)
+            .expect("bundle must verify");
 
     assert_eq!(manifest.bundle_version, "0.1.0-reference");
-    assert_eq!(manifest.key_id, "reference-model-2026-b");
+    assert_eq!(manifest.key_id, "reference-model-2026-c");
+    assert_eq!(manifest.rollback_generation, 2);
     assert_eq!(manifest.onnx.opset, 21);
     assert_eq!(manifest.onnx.quantization, "int8_qdq");
     assert_eq!(manifest.tensors.len(), 6);
+    assert!(
+        stage2.is_some(),
+        "models/active must ship signed Stage-2 weights"
+    );
 }
 
 #[test]
@@ -24,6 +31,10 @@ fn test_npu_session_active_transitions() {
     let session = NpuSession::from_config(&config, &PINNED_REFERENCE_PUBLIC_KEY);
 
     assert!(!session.is_degraded());
+    assert!(
+        session.stage2_verifier().is_some(),
+        "NpuSession::from_config must activate verified Stage-2 verifier"
+    );
     match session.state() {
         NpuState::Active { manifest } => {
             assert_eq!(manifest.onnx.file, "kavach_multitask_int8.onnx");
@@ -102,13 +113,13 @@ fn test_rollback_rejection_degrades_gracefully() {
     copy_dir("models/active", &tmp_dir);
 
     let vk = pinned_reference_verifying_key();
-    // Bundle generation is 1; require 42
+    // Bundle generation is 2; require 42
     let err = verify_bundle_dir(&tmp_dir, &vk, 42).unwrap_err();
     assert!(matches!(
         err,
         DegradedReason::RollbackRejected {
             minimum: 42,
-            actual: 1
+            actual: 2
         }
     ));
 
