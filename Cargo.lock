@@ -611,6 +611,7 @@ version = "0.3.0-alpha"
 dependencies = [
  "hex",
  "kavach-core",
+ "kavach-sensors",
  "kavach-tripwire",
  "serde",
  "serde_json",
