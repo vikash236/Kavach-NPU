@@ -64,15 +64,27 @@ fn resolve_allowed_uid(args: &[String]) -> Result<u32, String> {
 #[cfg(target_os = "linux")]
 fn load_verified_allowlist(
     path: &std::path::Path,
+    required_generation: u64,
+    explicit_path: bool,
 ) -> Result<Option<kavach_core::AllowlistManifest>, String> {
     if !path.exists() {
+        if explicit_path {
+            return Err(format!("allowlist not found at {}", path.display()));
+        }
         return Ok(None);
     }
     let bytes = std::fs::read(path)
         .map_err(|e| format!("failed reading allowlist {}: {e}", path.display()))?;
     let verifying_key = kavach_core::pinned_reference_verifying_key();
-    let manifest = kavach_core::AllowlistManifest::parse_and_verify(&bytes, &verifying_key)
-        .map_err(|e| format!("allowlist verification failed ({}): {e}", path.display()))?;
+    let now_utc = kavach_core::current_utc_rfc3339();
+    let manifest = kavach_core::AllowlistManifest::parse_and_verify_with_policy(
+        &bytes,
+        &verifying_key,
+        required_generation,
+        Some(kavach_core::PINNED_REFERENCE_KEY_ID),
+        &now_utc,
+    )
+    .map_err(|e| format!("allowlist verification failed ({}): {e}", path.display()))?;
     Ok(Some(manifest))
 }
 
@@ -192,12 +204,19 @@ fn run_broker() {
                 std::process::exit(2);
             }
         };
-    let allowlist_path = args
+    let explicit_allowlist = args
         .windows(2)
         .find(|w| w[0] == "--allowlist")
-        .map(|w| PathBuf::from(&w[1]))
+        .map(|w| PathBuf::from(&w[1]));
+    let allowlist_path = explicit_allowlist
+        .as_ref()
+        .cloned()
         .unwrap_or_else(|| config.allowlist.manifest_path.clone());
-    let loaded_allowlist = match load_verified_allowlist(&allowlist_path) {
+    let loaded_allowlist = match load_verified_allowlist(
+        &allowlist_path,
+        config.allowlist.required_policy_generation,
+        explicit_allowlist.is_some(),
+    ) {
         Ok(m) => m,
         Err(e) => {
             eprintln!(

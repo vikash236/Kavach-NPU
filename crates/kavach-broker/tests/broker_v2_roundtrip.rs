@@ -1,15 +1,14 @@
 #![cfg(target_os = "linux")]
 
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::SigningKey;
 use kavach_broker::policy::{BrokerDecision, LinuxBrokerPolicy};
 use kavach_broker::server::LinuxBrokerServer;
 use kavach_core::allowlist::sha256_file_hex;
 use kavach_core::{
     AllowlistEntry, AllowlistManifest, ArtifactVersion, DispatchError, NetworkQuarantineSpec,
-    PlatformKind, VerdictV2, VerdictV2Action, encode_base64, read_linux_proc_starttime,
+    PlatformKind, VerdictV2, VerdictV2Action, read_linux_proc_starttime,
 };
 use kavach_sensors::{LinuxBrokerV2Client, UnixBrokerV2Dispatcher};
-use sha2::{Digest, Sha256};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -179,15 +178,13 @@ fn test_broker_v2_socket_negative_and_positive_policy_flow() {
     let exe_sha = sha256_file_hex(&exe_path).expect("sha256 child exe");
     let signing = SigningKey::from_bytes(&[7u8; 32]);
     let verifying = signing.verifying_key();
-    let payload_digest = Sha256::digest(b"phase4a-allowlist");
-    let sig_b64 = encode_base64(&signing.sign(&payload_digest).to_bytes());
-    let manifest_json = serde_json::to_vec(&AllowlistManifest {
+    let mut allow_manifest = AllowlistManifest {
         artifact_version: ArtifactVersion { major: 1, minor: 0 },
         allowlist_id: "phase4a-test".into(),
         issued_at: "2026-12-10T00:00:00Z".into(),
         expires_at: "2027-12-10T00:00:00Z".into(),
         policy_generation: policy_gen,
-        signed_payload_sha256: hex::encode(payload_digest),
+        signed_payload_sha256: String::new(),
         key_id: "test-key".into(),
         entries: vec![AllowlistEntry {
             entry_id: "exempt-sleep".into(),
@@ -198,9 +195,12 @@ fn test_broker_v2_socket_negative_and_positive_policy_flow() {
             path_scope: vec![exe_path.to_string_lossy().into_owned()],
             expires_at: "2027-12-10T00:00:00Z".into(),
         }],
-        signature: sig_b64,
-    })
-    .expect("serialize allowlist");
+        signature: String::new(),
+    };
+    allow_manifest
+        .sign_in_place(&signing)
+        .expect("sign test allowlist");
+    let manifest_json = serde_json::to_vec(&allow_manifest).expect("serialize allowlist");
     let verified =
         AllowlistManifest::parse_and_verify(&manifest_json, &verifying).expect("verify allowlist");
     policy.set_allowlist(Some(verified));

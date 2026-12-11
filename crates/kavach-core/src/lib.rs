@@ -23,12 +23,15 @@ pub mod wire;
 pub mod wire_v2;
 pub use allowlist::{
     AllowlistEntry, AllowlistError, AllowlistManifest, AuthenticodeIdentity, ElfIdentity,
-    LINUX_WATCH_ROOTS, is_linux_watch_excluded, is_linux_watch_path,
+    LINUX_WATCH_ROOTS, current_utc_rfc3339, is_linux_watch_excluded, is_linux_watch_path,
+    utc_rfc3339_after_days,
 };
 pub use config::{
     AllowlistConfig, ConfigError, ContainmentConfig, KavachConfig, ModelConfig, WslConfig,
 };
-pub use keys::{PINNED_REFERENCE_PUBLIC_KEY, pinned_reference_verifying_key};
+pub use keys::{
+    PINNED_REFERENCE_KEY_ID, PINNED_REFERENCE_PUBLIC_KEY, pinned_reference_verifying_key,
+};
 pub use manifest::{
     DegradedReason, ModelManifest, OnnxMetadata, Stage2WeightsRef, TensorContract, decode_base64,
     encode_base64,

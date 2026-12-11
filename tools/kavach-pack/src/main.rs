@@ -2,6 +2,7 @@
 //!
 //! Conforms to ADR 004, ADR 006, and docs/schemas/model-manifest-v1.md.
 
+mod allowlist_cmd;
 mod onnx_builder;
 
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
@@ -54,6 +55,32 @@ SUBCOMMANDS:
                     --key-id <ID>      Optional updated key_id (e.g. reference-model-2026-c)
                     --rollback <GEN>   Optional updated rollback_generation
 
+    allowlist-build
+                Build (and optionally sign) policy/allowlist.json from an allowlist spec JSON
+                Options:
+                    --spec <FILE>      Input AllowlistSpecFile JSON listing trusted binaries
+                    --output <FILE>    Output manifest path (default: policy/allowlist.json)
+                    --key <FILE>       Optional Ed25519 signing key
+                    --key-id <ID>      Optional key_id override (default: reference-model-2026-c)
+                    --generation <N>   Optional policy_generation override (default: 7)
+                    --days <N>         Validity window in days (default: 90)
+
+    allowlist-sign
+                Recompute RFC 8785 digest and Ed25519-sign an existing allowlist JSON
+                Options:
+                    --key <FILE>       Ed25519 signing key
+                    --allowlist <FILE> Target allowlist JSON (default: policy/allowlist.json)
+                    --key-id <ID>      Optional key_id override
+                    --generation <N>   Optional policy_generation override
+
+    allowlist-verify
+                Verify allowlist signature, digest, policy generation, expiry, and optional disk drift
+                Options:
+                    --allowlist <FILE> Target allowlist JSON (default: policy/allowlist.json)
+                    --pubkey <FILE>    Optional public key file (default: built-in pinned key)
+                    --min-generation <N> Minimum policy_generation (default: 7)
+                    --check-host       Verify live host binaries at path_scope still match pinned SHA-256
+
     init-dev    Convenience command: generate keys, stub ONNX, manifest.json, and manifest.sig
                 Options:
                     --bundle-dir <DIR> Target bundle directory (default: models/active)
@@ -64,7 +91,7 @@ SUBCOMMANDS:
     );
 }
 
-fn parse_arg(args: &[String], flag: &str) -> Option<String> {
+pub(crate) fn parse_arg(args: &[String], flag: &str) -> Option<String> {
     for i in 0..args.len() {
         if args[i] == flag && i + 1 < args.len() {
             return Some(args[i + 1].clone());
@@ -129,7 +156,7 @@ fn cmd_stub_onnx(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn load_signing_key(path_str: &str) -> Result<SigningKey, String> {
+pub(crate) fn load_signing_key(path_str: &str) -> Result<SigningKey, String> {
     let data =
         fs::read(path_str).map_err(|e| format!("failed to read key file {path_str}: {e}"))?;
     if data.len() == 32 {
@@ -153,7 +180,7 @@ fn load_signing_key(path_str: &str) -> Result<SigningKey, String> {
     ))
 }
 
-fn load_verifying_key(path_str: Option<&str>) -> Result<VerifyingKey, String> {
+pub(crate) fn load_verifying_key(path_str: Option<&str>) -> Result<VerifyingKey, String> {
     if let Some(p) = path_str {
         let data = fs::read(p).map_err(|e| format!("read pubkey {p}: {e}"))?;
         if data.len() == 32 {
@@ -494,6 +521,9 @@ fn main() {
         "sign" => cmd_sign(&args[2..]),
         "verify" => cmd_verify(&args[2..]),
         "attach-stage2" => cmd_attach_stage2(&args[2..]),
+        "allowlist-build" => allowlist_cmd::cmd_allowlist_build(&args[2..]),
+        "allowlist-sign" => allowlist_cmd::cmd_allowlist_sign(&args[2..]),
+        "allowlist-verify" => allowlist_cmd::cmd_allowlist_verify(&args[2..]),
         "init-dev" => cmd_init_dev(&args[2..]),
         "--help" | "-h" | "help" => {
             print_usage();

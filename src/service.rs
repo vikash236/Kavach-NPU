@@ -330,6 +330,7 @@ pub mod linux_service {
     pub const DEFAULT_EBPF_INSTALL_OBJ: &str = "/usr/local/lib/kavach/kavach_probes.bpf.o";
     pub const DEFAULT_EBPF_SRC_OBJ: &str = "kavach-ebpf/target/kavach_probes.bpf.o";
     pub const DEFAULT_ACTIVE_MODELS_DIR: &str = "models/active";
+    pub const DEFAULT_ALLOWLIST_PATH: &str = "policy/allowlist.json";
     pub const DEFAULT_BROKER_SOCKET_PATH: &str = "/run/kavach/broker.sock";
     pub const DEFAULT_DRILL_TTL_SECONDS: u32 = super::DEFAULT_DRILL_TTL_SECONDS;
 
@@ -578,8 +579,10 @@ Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=10s
 NoNewPrivileges=yes
-CapabilityBoundingSet=CAP_KILL CAP_NET_ADMIN
-AmbientCapabilities=CAP_KILL CAP_NET_ADMIN
+# CAP_SYS_PTRACE is required under kernel.yama.ptrace_scope=1 so the broker can readlink/open
+# /proc/<pid>/exe on non-root target processes for is_protected_system_exe & AllowlistManifest checks.
+CapabilityBoundingSet=CAP_KILL CAP_NET_ADMIN CAP_SYS_PTRACE
+AmbientCapabilities=CAP_KILL CAP_NET_ADMIN CAP_SYS_PTRACE
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
@@ -616,9 +619,9 @@ WantedBy=multi-user.target
 pub mod manager {
     use super::linux_service::{
         BROKER_SERVICE_UNIT, BROKER_SOCKET_UNIT, DEFAULT_ACTIVE_MODELS_DIR,
-        DEFAULT_BIN_INSTALL_PATH, DEFAULT_BROKER_BIN_INSTALL_PATH, DEFAULT_BROKER_SOCKET_PATH,
-        DEFAULT_DRILL_TTL_SECONDS, DEFAULT_EBPF_INSTALL_OBJ, DEFAULT_EBPF_SRC_OBJ,
-        DEFAULT_INSTALL_LIB_DIR, EBPF_UNIT, FANOTIFY_UNIT, OBSERVER_UNIT,
+        DEFAULT_ALLOWLIST_PATH, DEFAULT_BIN_INSTALL_PATH, DEFAULT_BROKER_BIN_INSTALL_PATH,
+        DEFAULT_BROKER_SOCKET_PATH, DEFAULT_DRILL_TTL_SECONDS, DEFAULT_EBPF_INSTALL_OBJ,
+        DEFAULT_EBPF_SRC_OBJ, DEFAULT_INSTALL_LIB_DIR, EBPF_UNIT, FANOTIFY_UNIT, OBSERVER_UNIT,
         render_broker_systemd_units, render_broker_systemd_units_with_ttl,
         render_systemd_units_with_broker_opts,
     };
@@ -687,32 +690,64 @@ pub mod manager {
         }
     }
 
-    fn copy_executable_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+    fn copy_file_atomic_mode(src: &Path, dst: &Path, mode: u32) -> Result<(), String> {
         if !src.is_file() {
-            return Err(format!("binary missing at {}", src.display()));
+            return Err(format!("file missing at {}", src.display()));
         }
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("mkdir {} failed: {e}", parent.display()))?;
         }
-        // Staging via temp sibling + rename avoids ETXTBSY when upgrading a running service.
+        // Staging via temp sibling + rename avoids ETXTBSY or partial reads on redeploy.
         let tmp = dst.with_extension("tmp");
         std::fs::copy(src, &tmp)
             .map_err(|e| format!("copy {} -> {} failed: {e}", src.display(), tmp.display()))?;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))
             .map_err(|e| format!("chmod {} failed: {e}", tmp.display()))?;
         std::fs::rename(&tmp, dst).map_err(|e| format!("install {} failed: {e}", dst.display()))?;
         Ok(())
     }
 
     pub(crate) fn stage_broker_binary(src_broker: &Path, dst_broker: &Path) -> Result<(), String> {
-        copy_executable_atomic(src_broker, dst_broker)
+        copy_file_atomic_mode(src_broker, dst_broker, 0o755)
+    }
+
+    pub(crate) fn validate_install_allowlist(
+        allowlist_path: &Path,
+        with_broker: bool,
+    ) -> Result<Option<&Path>, String> {
+        if !allowlist_path.is_file() {
+            if with_broker {
+                return Err(format!(
+                    "signed allowlist missing at {} (build and sign with `kavach-pack allowlist-build` before enabling --with-broker)",
+                    allowlist_path.display()
+                ));
+            }
+            return Ok(None);
+        }
+        let bytes = std::fs::read(allowlist_path)
+            .map_err(|e| format!("failed reading {}: {e}", allowlist_path.display()))?;
+        let verifying_key = kavach_core::pinned_reference_verifying_key();
+        let min_gen = kavach_core::KavachConfig::safe_defaults()
+            .allowlist
+            .required_policy_generation;
+        let now_utc = kavach_core::current_utc_rfc3339();
+        kavach_core::AllowlistManifest::parse_and_verify_with_policy(
+            &bytes,
+            &verifying_key,
+            min_gen,
+            Some(kavach_core::PINNED_REFERENCE_KEY_ID),
+            &now_utc,
+        )
+        .map_err(|e| format!("allowlist verification failed ({}): {e}", allowlist_path.display()))?;
+        Ok(Some(allowlist_path))
     }
 
     pub(crate) fn stage_install_artifacts(
         src_bin: &Path,
         src_ebpf_obj: &Path,
         src_models_dir: &Path,
+        src_allowlist: Option<&Path>,
         dst_bin: &Path,
         dst_lib_dir: &Path,
     ) -> Result<(), String> {
@@ -733,6 +768,11 @@ pub mod manager {
                 src_models_dir.display()
             ));
         }
+        if let Some(allow_src) = src_allowlist
+            && !allow_src.is_file()
+        {
+            return Err(format!("allowlist missing at {}", allow_src.display()));
+        }
 
         let dst_models_parent = dst_lib_dir.join("models");
         let dst_models_dir = dst_models_parent.join("active");
@@ -747,18 +787,10 @@ pub mod manager {
                 .map_err(|e| format!("chmod {} failed: {e}", dir.display()))?;
         }
 
-        copy_executable_atomic(src_bin, dst_bin)?;
+        copy_file_atomic_mode(src_bin, dst_bin, 0o755)?;
 
         let dst_ebpf = dst_lib_dir.join("kavach_probes.bpf.o");
-        std::fs::copy(src_ebpf_obj, &dst_ebpf).map_err(|e| {
-            format!(
-                "copy {} -> {} failed: {e}",
-                src_ebpf_obj.display(),
-                dst_ebpf.display()
-            )
-        })?;
-        std::fs::set_permissions(&dst_ebpf, std::fs::Permissions::from_mode(0o644))
-            .map_err(|e| format!("chmod {} failed: {e}", dst_ebpf.display()))?;
+        copy_file_atomic_mode(src_ebpf_obj, &dst_ebpf, 0o644)?;
 
         for entry in std::fs::read_dir(src_models_dir)
             .map_err(|e| format!("readdir {} failed: {e}", src_models_dir.display()))?
@@ -767,16 +799,18 @@ pub mod manager {
             let path = entry.path();
             if path.is_file() {
                 let target = dst_models_dir.join(entry.file_name());
-                std::fs::copy(&path, &target).map_err(|e| {
-                    format!(
-                        "copy {} -> {} failed: {e}",
-                        path.display(),
-                        target.display()
-                    )
-                })?;
-                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644))
-                    .map_err(|e| format!("chmod {} failed: {e}", target.display()))?;
+                copy_file_atomic_mode(&path, &target, 0o644)?;
             }
+        }
+
+        if let Some(allow_src) = src_allowlist {
+            let dst_policy_dir = dst_lib_dir.join("policy");
+            std::fs::create_dir_all(&dst_policy_dir)
+                .map_err(|e| format!("mkdir {} failed: {e}", dst_policy_dir.display()))?;
+            std::fs::set_permissions(&dst_policy_dir, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("chmod {} failed: {e}", dst_policy_dir.display()))?;
+            let dst_allowlist = dst_policy_dir.join("allowlist.json");
+            copy_file_atomic_mode(allow_src, &dst_allowlist, 0o644)?;
         }
         Ok(())
     }
@@ -869,6 +903,9 @@ pub mod manager {
             ));
         }
 
+        let allowlist_path = Path::new(DEFAULT_ALLOWLIST_PATH);
+        let validated_allowlist = validate_install_allowlist(allowlist_path, with_broker)?;
+
         let dst_bin = Path::new(DEFAULT_BIN_INSTALL_PATH);
         let dst_broker_bin = Path::new(DEFAULT_BROKER_BIN_INSTALL_PATH);
         let dst_lib_dir = Path::new(DEFAULT_INSTALL_LIB_DIR);
@@ -876,6 +913,7 @@ pub mod manager {
             &src_exe,
             Path::new(DEFAULT_EBPF_SRC_OBJ),
             Path::new(DEFAULT_ACTIVE_MODELS_DIR),
+            validated_allowlist,
             dst_bin,
             dst_lib_dir,
         )?;
@@ -938,8 +976,13 @@ pub mod manager {
             ))
         } else {
             run_systemctl(&["enable", OBSERVER_UNIT, FANOTIFY_UNIT, EBPF_UNIT])?;
+            let allow_note = if validated_allowlist.is_some() {
+                format!(", {}/policy/allowlist.json", dst_lib_dir.display())
+            } else {
+                String::new()
+            };
             Ok(format!(
-                "Staged {bin}, {lib}/kavach_probes.bpf.o, {lib}/models/active/ and enabled ({OBSERVER_UNIT}, {FANOTIFY_UNIT}, {EBPF_UNIT}).",
+                "Staged {bin}, {lib}/kavach_probes.bpf.o, {lib}/models/active/{allow_note} and enabled ({OBSERVER_UNIT}, {FANOTIFY_UNIT}, {EBPF_UNIT}).",
                 bin = dst_bin.display(),
                 lib = dst_lib_dir.display()
             ))
@@ -1154,7 +1197,11 @@ mod tests {
         );
         assert!(broker_units[1].content.contains("--allow-user kavach"));
         assert!(broker_units[1].content.contains("--suspend-ttl-secs 30"));
-        assert!(broker_units[1].content.contains("CAP_KILL CAP_NET_ADMIN"));
+        assert!(
+            broker_units[1]
+                .content
+                .contains("CAP_KILL CAP_NET_ADMIN CAP_SYS_PTRACE")
+        );
         assert!(
             broker_units[1]
                 .content
@@ -1176,8 +1223,10 @@ mod tests {
 
         let fake_bin = tmp.join("src_bin");
         let fake_ebpf = tmp.join("src_probes.bpf.o");
+        let fake_allowlist = tmp.join("allowlist.json");
         std::fs::write(&fake_bin, b"elf-bin").expect("write bin");
         std::fs::write(&fake_ebpf, b"ebpf-elf").expect("write ebpf");
+        std::fs::write(&fake_allowlist, b"{}").expect("write allowlist");
 
         let dst_bin = tmp.join("usr/local/bin/kavach-npu");
         let dst_lib = tmp.join("usr/local/lib/kavach");
@@ -1185,6 +1234,7 @@ mod tests {
             &fake_bin,
             &fake_ebpf,
             std::path::Path::new("models/active"),
+            Some(&fake_allowlist),
             &dst_bin,
             &dst_lib,
         )
@@ -1203,6 +1253,27 @@ mod tests {
                 .join("models/active/kavach_stage2_int8.json")
                 .is_file()
         );
+        assert!(dst_lib.join("policy/allowlist.json").is_file());
+        assert_eq!(
+            std::fs::metadata(dst_lib.join("policy/allowlist.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+
+        let missing_err =
+            manager::validate_install_allowlist(&tmp.join("missing_allowlist.json"), true)
+                .unwrap_err();
+        assert!(missing_err.contains("signed allowlist missing"));
+        assert!(
+            manager::validate_install_allowlist(&tmp.join("missing_allowlist.json"), false)
+                .unwrap()
+                .is_none()
+        );
+        let invalid_err = manager::validate_install_allowlist(&fake_allowlist, true).unwrap_err();
+        assert!(invalid_err.contains("allowlist verification failed"));
 
         let fake_broker = tmp.join("src_broker");
         std::fs::write(&fake_broker, b"broker-elf").expect("write broker");

@@ -2,6 +2,9 @@
 
 use ed25519_dalek::VerifyingKey;
 
+/// Rotated Ed25519 key identifier (`reference-model-2026-c`).
+pub const PINNED_REFERENCE_KEY_ID: &str = "reference-model-2026-c";
+
 /// Rotated Ed25519 public key (`reference-model-2026-c`) for the reference model bundle.
 ///
 /// Replaces `reference-model-2026-b` per audited rotation procedure (ADR 004 / ADR 009).

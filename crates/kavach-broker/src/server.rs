@@ -127,12 +127,20 @@ impl LinuxBrokerServer {
             if verdict.requested_action.requires_process() {
                 let cgroup = read_proc_cgroup(verdict.target_process_id);
                 let exe = read_proc_exe(verdict.target_process_id);
-                let sha = if policy.has_allowlist() {
-                    exe.as_deref().and_then(|p| sha256_file_hex(p).ok())
+                let exe_str = exe.as_ref().map(|p| p.to_string_lossy().into_owned());
+                // Hash `/proc/<pid>/exe` directly instead of resolving the target path under
+                // `/home` (which `ProtectHome=yes` hides) and to bind verification to the live inode.
+                let sha = if policy.has_allowlist()
+                    && exe_str
+                        .as_deref()
+                        .is_some_and(|p| !p.ends_with(" (deleted)"))
+                {
+                    let proc_exe =
+                        PathBuf::from(format!("/proc/{}/exe", verdict.target_process_id));
+                    sha256_file_hex(&proc_exe).ok()
                 } else {
                     None
                 };
-                let exe_str = exe.map(|p| p.to_string_lossy().into_owned());
                 (cgroup, exe_str, sha)
             } else {
                 (None, None, None)
