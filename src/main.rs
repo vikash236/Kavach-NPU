@@ -860,10 +860,17 @@ pub fn run_live_sentinel_daemon_ext(config: &KavachConfig, continuous: bool, max
 }
 
 #[cfg(target_os = "linux")]
+const STAGE2_SUSPEND_MIN_DISTINCT_FILES: usize = kavach_tripwire::DEFAULT_SUSPENSION_FILE_THRESHOLD;
+#[cfg(target_os = "linux")]
+const STAGE2_SUSPEND_WINDOW_MS: u64 = 10_000;
+
+#[cfg(target_os = "linux")]
 struct BrokerDispatchGuard {
     client: Option<kavach_sensors::LinuxBrokerV2Client>,
     recent_suspends: std::collections::HashMap<(u32, u64), u64>,
     recent_quarantines: std::collections::HashMap<IpAddr, u64>,
+    stage2_flagged_files:
+        std::collections::HashMap<(u32, u64), (u64, std::collections::HashSet<String>)>,
 }
 
 #[cfg(target_os = "linux")]
@@ -873,6 +880,7 @@ impl BrokerDispatchGuard {
             client,
             recent_suspends: std::collections::HashMap::new(),
             recent_quarantines: std::collections::HashMap::new(),
+            stage2_flagged_files: std::collections::HashMap::new(),
         }
     }
 
@@ -886,6 +894,58 @@ impl BrokerDispatchGuard {
         } else {
             "observer_only"
         }
+    }
+
+    /// Records a Stage-2 Head 2A flagged file path for `(pid, ticks)` and returns total distinct flagged
+    /// files observed within `STAGE2_SUSPEND_WINDOW_MS` (pruning expired entries cleanly).
+    fn record_stage2_flagged_file(
+        &mut self,
+        pid: u32,
+        ticks: u64,
+        path: &str,
+        now_ms: u64,
+    ) -> usize {
+        self.stage2_flagged_files
+            .retain(|_, (started, _)| now_ms.saturating_sub(*started) <= STAGE2_SUSPEND_WINDOW_MS);
+        let entry = self
+            .stage2_flagged_files
+            .entry((pid, ticks))
+            .or_insert_with(|| (now_ms, std::collections::HashSet::new()));
+        if now_ms.saturating_sub(entry.0) > STAGE2_SUSPEND_WINDOW_MS {
+            entry.0 = now_ms;
+            entry.1.clear();
+        }
+        if entry.1.len() < 64 {
+            entry.1.insert(path.to_string());
+        }
+        entry.1.len()
+    }
+
+    /// Evaluates Stage-2 Head 2A multi-file threshold before dispatching `SuspendAndAlert`.
+    fn dispatch_stage2_if_burst(
+        &mut self,
+        pid: u32,
+        outcome_ticks: Option<u64>,
+        path: &str,
+        now_ms: u64,
+    ) -> Option<String> {
+        let ticks = outcome_ticks.or_else(|| kavach_core::read_linux_proc_starttime(pid).ok())?;
+        let count = self.record_stage2_flagged_file(pid, ticks, path, now_ms);
+        self.client.as_ref()?;
+        if count < STAGE2_SUSPEND_MIN_DISTINCT_FILES {
+            return Some(format!(
+                "awaiting_multi_file_burst({count}/{STAGE2_SUSPEND_MIN_DISTINCT_FILES})"
+            ));
+        }
+        let evidence = u8::try_from(count).unwrap_or(u8::MAX);
+        self.dispatch_suspend(
+            pid,
+            Some(ticks),
+            evidence,
+            "head2a_stage2_burst",
+            path,
+            now_ms,
+        )
     }
 
     fn dispatch_suspend(
@@ -1158,11 +1218,9 @@ pub fn run_live_sentinel_daemon_configured(
                 && s2.detected_malicious
             {
                 let score = s2.score.unwrap_or(0.0);
-                let broker_status = broker.dispatch_suspend(
+                let broker_status = broker.dispatch_stage2_if_burst(
                     outcome.pid,
                     outcome.start_ticks,
-                    1,
-                    "head2a_stage2",
                     &outcome.path,
                     now_ms,
                 );
@@ -1189,11 +1247,14 @@ pub fn run_live_sentinel_daemon_configured(
                     None,
                 );
             }
-            if let Some(burst) = outcome.burst {
+            if let Some(burst) = outcome.burst
+                && burst.entropy_summary.is_anomalous
+                && burst.distinct_files.len() >= STAGE2_SUSPEND_MIN_DISTINCT_FILES
+            {
                 let broker_status = broker.dispatch_suspend(
                     burst.pid,
                     outcome.start_ticks,
-                    2,
+                    burst.corroborating_evidence_count.max(2),
                     "tripwire_burst",
                     &outcome.path,
                     now_ms,
@@ -1878,5 +1939,38 @@ mod tests {
     #[test]
     fn test_npu_check_execution() {
         run_npu_check();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_broker_dispatch_requires_three_distinct_stage2_files() {
+        let client = kavach_sensors::LinuxBrokerV2Client::new(
+            "/nonexistent/kavach-test-broker.sock",
+            [0x11; 32],
+            0,
+            30,
+        );
+        let mut guard = BrokerDispatchGuard::new(Some(client));
+
+        // 1st file -> awaiting_multi_file_burst(1/3), never dials broker.
+        assert_eq!(
+            guard.dispatch_stage2_if_burst(4242, Some(100), "/opt/test/a.tmp", 1_000),
+            Some("awaiting_multi_file_burst(1/3)".to_string())
+        );
+        // Repeated write to the same file path does not advance distinct-file count.
+        assert_eq!(
+            guard.dispatch_stage2_if_burst(4242, Some(100), "/opt/test/a.tmp", 1_200),
+            Some("awaiting_multi_file_burst(1/3)".to_string())
+        );
+        // 2nd distinct path -> still awaits 3rd file.
+        assert_eq!(
+            guard.dispatch_stage2_if_burst(4242, Some(100), "/opt/test/b.tmp", 1_400),
+            Some("awaiting_multi_file_burst(2/3)".to_string())
+        );
+        // 3rd distinct path within 10s crosses threshold and attempts broker dispatch.
+        assert_eq!(
+            guard.dispatch_stage2_if_burst(4242, Some(100), "/opt/test/c.tmp", 1_600),
+            Some("rejected:BrokerUnreachable".to_string())
+        );
     }
 }

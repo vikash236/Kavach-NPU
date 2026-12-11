@@ -32,12 +32,56 @@ pub fn is_protected_ip(ip: IpAddr) -> bool {
     kavach_core::is_protected_quarantine_ip(ip)
 }
 
-/// Checks whether a cgroup v2 path belongs to critical system or Kavach services that must never be frozen.
+/// Checks whether a cgroup v2 path belongs to critical system, desktop-compositor, or Kavach services.
 pub fn is_protected_cgroup(cgroup: &str) -> bool {
     cgroup == "/init.scope"
         || cgroup.starts_with("/system.slice/systemd-")
         || cgroup.starts_with("/system.slice/dbus")
         || cgroup.starts_with("/system.slice/kavach-")
+        || cgroup.starts_with("/system.slice/display-manager")
+        || cgroup.starts_with("/system.slice/gdm")
+        || cgroup.contains("/org.gnome.Shell")
+        || cgroup.contains("/session.slice/dbus")
+        || cgroup.contains("/session.slice/xdg-desktop-portal")
+        || cgroup.contains("/session.slice/pipewire")
+        || cgroup.contains("/session.slice/wireplumber")
+}
+
+/// Checks whether a resolved executable path belongs to critical OS/compositor infrastructure.
+pub fn is_protected_system_exe(exe_path: &str) -> bool {
+    let is_sys_prefix = exe_path.starts_with("/usr/bin/")
+        || exe_path.starts_with("/usr/lib/")
+        || exe_path.starts_with("/usr/libexec/")
+        || exe_path.starts_with("/usr/sbin/")
+        || exe_path.starts_with("/bin/")
+        || exe_path.starts_with("/sbin/");
+    if !is_sys_prefix {
+        return false;
+    }
+    let Some(name) = std::path::Path::new(exe_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+    else {
+        return false;
+    };
+    matches!(
+        name,
+        "gnome-shell"
+            | "Xwayland"
+            | "Xorg"
+            | "mutter"
+            | "kwin_wayland"
+            | "kwin_x11"
+            | "sway"
+            | "Hyprland"
+            | "dbus-daemon"
+            | "dbus-broker"
+            | "dbus-broker-launch"
+            | "systemd"
+            | "systemd-journald"
+            | "pipewire"
+            | "wireplumber"
+    )
 }
 
 /// Checks whether a PID is protected from containment.
@@ -256,6 +300,7 @@ impl LinuxBrokerPolicy {
                     self.observer_pid,
                     target_cgroup,
                 )
+                || target_exe_path.is_some_and(is_protected_system_exe)
             {
                 return Err(DispatchError::ActionDenied);
             }
@@ -422,6 +467,26 @@ mod tests {
             policy.evaluate(
                 &sample_v2(VerdictV2Action::SuspendAndAlert, 4000, 1),
                 Some("/system.slice/kavach-observer.service"),
+                15_000
+            ),
+            Err(DispatchError::ActionDenied)
+        );
+        assert_eq!(
+            policy.evaluate_target(
+                &sample_v2(VerdictV2Action::SuspendAndAlert, 4000, 1),
+                Some("/user.slice/user-1000.slice/user@1000.service/session.slice/org.gnome.Shell@wayland.service"),
+                Some("/usr/bin/gnome-shell"),
+                None,
+                15_000
+            ),
+            Err(DispatchError::ActionDenied)
+        );
+        assert_eq!(
+            policy.evaluate_target(
+                &sample_v2(VerdictV2Action::SuspendAndAlert, 4000, 1),
+                Some("/user.slice/user-1000.slice/session-2.scope"),
+                Some("/usr/bin/gnome-shell"),
+                None,
                 15_000
             ),
             Err(DispatchError::ActionDenied)

@@ -920,16 +920,18 @@ pub mod manager {
         }
         run_systemctl(&["daemon-reload"])?;
         if with_broker {
-            run_systemctl(&[
-                "enable",
-                OBSERVER_UNIT,
-                FANOTIFY_UNIT,
-                EBPF_UNIT,
-                BROKER_SOCKET_UNIT,
+            // Never auto-enable active-containment units on boot: Phase 4 drills are manual-start only
+            // so a reboot cannot re-arm SIGSTOP/nftables unattended.
+            let _ = run_systemctl(&[
+                "disable",
                 BROKER_SERVICE_UNIT,
-            ])?;
+                BROKER_SOCKET_UNIT,
+                EBPF_UNIT,
+                FANOTIFY_UNIT,
+                OBSERVER_UNIT,
+            ]);
             Ok(format!(
-                "Staged {bin}, {broker}, {lib}/kavach_probes.bpf.o, {lib}/models/active/ and enabled ({OBSERVER_UNIT}, {FANOTIFY_UNIT}, {EBPF_UNIT}, {BROKER_SOCKET_UNIT}, {BROKER_SERVICE_UNIT}; suspend_ttl={suspend_ttl_secs}s, quarantine_ttl={quarantine_ttl_secs}s).",
+                "Staged {bin}, {broker}, {lib}/kavach_probes.bpf.o, {lib}/models/active/ (manual start only, not boot-enabled; suspend_ttl={suspend_ttl_secs}s, quarantine_ttl={quarantine_ttl_secs}s).",
                 bin = dst_bin.display(),
                 broker = dst_broker_bin.display(),
                 lib = dst_lib_dir.display(),

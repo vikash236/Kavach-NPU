@@ -126,14 +126,13 @@ impl LinuxBrokerServer {
         let (target_cgroup, target_exe_path, target_exe_sha256) =
             if verdict.requested_action.requires_process() {
                 let cgroup = read_proc_cgroup(verdict.target_process_id);
-                let (exe_str, sha) = if policy.has_allowlist() {
-                    let exe = read_proc_exe(verdict.target_process_id);
-                    let sha = exe.as_deref().and_then(|p| sha256_file_hex(p).ok());
-                    let exe_str = exe.map(|p| p.to_string_lossy().into_owned());
-                    (exe_str, sha)
+                let exe = read_proc_exe(verdict.target_process_id);
+                let sha = if policy.has_allowlist() {
+                    exe.as_deref().and_then(|p| sha256_file_hex(p).ok())
                 } else {
-                    (None, None)
+                    None
                 };
+                let exe_str = exe.map(|p| p.to_string_lossy().into_owned());
                 (cgroup, exe_str, sha)
             } else {
                 (None, None, None)
