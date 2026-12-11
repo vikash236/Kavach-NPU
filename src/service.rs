@@ -423,7 +423,7 @@ WantedBy=multi-user.target
 
         let fanotify = format!(
             r#"[Unit]
-Description=Kavach-NPU Isolated fanotify Mount Collector
+Description=Kavach-NPU Isolated fanotify Filesystem Collector
 BindsTo=kavach-observer.service
 After=kavach-observer.service
 

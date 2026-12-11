@@ -1,6 +1,6 @@
 //! Collector-isolated Linux `fanotify` Tripwire sensor and anti-FP workload policy.
 //!
-//! Per ADR 010: `FAN_MARK_MOUNT` requires `CAP_SYS_ADMIN` (`fanotify_init(2)`).
+//! Per ADR 010: `FAN_MARK_FILESYSTEM` requires `CAP_SYS_ADMIN` (`fanotify_init(2)`).
 //! This module supports running as an isolated collector (`kavach-npu fanotify-collector`)
 //! streaming bounded sample events over `AF_UNIX`, or inline in privileged test/soak runs,
 //! while unprivileged observer sessions gracefully emit `CoverageDegradedEvent` on `EPERM`.
@@ -484,13 +484,19 @@ impl LiveFanotifyCollector {
 
         // Note: FAN_Q_OVERFLOW is an outgoing kernel notification event, not a valid fanotify_mark
         // input mask (passing it in mark() can fail with EINVAL). The kernel delivers it automatically.
+        // Use FAN_MARK_FILESYSTEM so events across the host superblock still deliver inside
+        // hardened `ProtectSystem=strict` / `ReadOnlyPaths=/` mount namespaces.
         let mask = MaskFlags::FAN_CLOSE_WRITE | MaskFlags::FAN_MODIFY;
+        let mut marked_devs = HashSet::new();
         for &root in watch_roots {
             let path = Path::new(root);
-            if path.exists() {
+            if let Ok(meta) = std::fs::metadata(path) {
+                if !marked_devs.insert(meta.dev()) {
+                    continue;
+                }
                 group
                     .mark(
-                        MarkFlags::FAN_MARK_ADD | MarkFlags::FAN_MARK_MOUNT,
+                        MarkFlags::FAN_MARK_ADD | MarkFlags::FAN_MARK_FILESYSTEM,
                         mask,
                         None::<i32>,
                         Some(path),
