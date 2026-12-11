@@ -32,11 +32,12 @@ pub fn is_protected_ip(ip: IpAddr) -> bool {
     kavach_core::is_protected_quarantine_ip(ip)
 }
 
-/// Checks whether a cgroup v2 path belongs to critical system services that must never be frozen.
+/// Checks whether a cgroup v2 path belongs to critical system or Kavach services that must never be frozen.
 pub fn is_protected_cgroup(cgroup: &str) -> bool {
     cgroup == "/init.scope"
         || cgroup.starts_with("/system.slice/systemd-")
         || cgroup.starts_with("/system.slice/dbus")
+        || cgroup.starts_with("/system.slice/kavach-")
 }
 
 /// Checks whether a PID is protected from containment.
@@ -413,6 +414,14 @@ mod tests {
             policy.evaluate(
                 &sample_v2(VerdictV2Action::SuspendAndAlert, 4000, 1),
                 Some("/system.slice/systemd-journald.service"),
+                15_000
+            ),
+            Err(DispatchError::ActionDenied)
+        );
+        assert_eq!(
+            policy.evaluate(
+                &sample_v2(VerdictV2Action::SuspendAndAlert, 4000, 1),
+                Some("/system.slice/kavach-observer.service"),
                 15_000
             ),
             Err(DispatchError::ActionDenied)
